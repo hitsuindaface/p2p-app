@@ -17,11 +17,15 @@ runs the trials on real machines.
 | Unit tests | One function or module, in a `#[cfg(test)] mod tests` inside the source file | Module owner | Every PR, on Windows, Linux and macOS | `cargo test` |
 | Property tests | A rule that must hold for any input, with random inputs from `proptest` | Module owner, testing lead | Every PR | `cargo test` |
 | Integration tests | Two real nodes in one test process, files in `tests/` | Testing lead | Every PR. Tests that need the network are `#[ignore]`d and run by hand | `cargo test` and `cargo test -- --ignored` |
+| Desktop app checks | The app in `app/` builds: TypeScript type check and Vite build, then format, lint and tests of `app/src-tauri` | App owner | Every PR, on Windows, Linux and macOS | `cargo xtask check-app` (also part of `cargo xtask check`) |
 | Lab tests | Fresh nodes in Docker containers on a private network, with `tc netem` to slow or break the link | Testing lead | Nightly on GitHub Actions, and by hand | `bash testlab/smoke.sh` (see [testlab/README.md](../testlab/README.md)) |
 | Fuzzing | Random bytes into the parsers; the only rule is "no crash" | Testing lead, with Alexander | 60 s on every PR, 1 hour nightly (from phase 5, not set up yet) | `cargo +nightly fuzz run <target>` |
 | Manual real-world tests | Three laptops (Windows, macOS, Linux) on one LAN, peers in two different homes, and the user test | Whole team | Planned dates: 5-7 Dec, 23 Dec-3 Jan, 4-8 Jan | A written protocol per test; results go in `docs/results-*.md` |
 
-`cargo xtask check` runs format, lint and all tests that are not ignored. CI runs
+`cargo xtask check` runs format, lint and all tests that are not ignored, first
+for the root workspace and then for the desktop app (`npm ci`, `npm run build`,
+and format, lint and tests in `app/src-tauri`). The app is its own Cargo
+project, so plain `cargo test` in the repo root does not test it. CI runs
 the same command ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)).
 The nightly lab is [`.github/workflows/lab.yml`](../.github/workflows/lab.yml).
 Scheduled runs only use `main`, so the lab always tests reviewed code.
@@ -29,7 +33,8 @@ Scheduled runs only use `main`, so the lab always tests reviewed code.
 ## 2. When a pull request is done
 
 - New code has tests. A bug fix has a test that failed before the fix.
-- `cargo xtask check` passes on your machine.
+- `cargo xtask check` passes on your machine. It covers the desktop app too, so
+  it needs Node.js; `cargo xtask doctor` tells you if it is missing.
 - CI is green on all three systems.
 - One teammate has approved it.
 

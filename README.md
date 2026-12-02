@@ -72,12 +72,15 @@ The commands are the same on Windows, Linux and macOS.
 | `cargo test`        | Run the tests                                                   |
 | `cargo fmt`         | Format the code                                                 |
 | `cargo lint`        | Run clippy and treat warnings as errors                         |
-| `cargo xtask check` | Format check, lint and tests: the same checks as CI             |
+| `cargo xtask check` | Format check, lint and tests, then the same for the desktop app: the same checks as CI |
+| `cargo xtask check-app` | Only the desktop app checks (`app/`): npm build, then format check, lint and tests |
 | `cargo xtask recap` | Start of the day: latest code, Rust update check, tool check, build |
 | `cargo xtask setup` | Install everything in `.dependencies`                           |
 | `cargo xtask doctor`| Check that everything is installed                              |
 
-Run `cargo xtask check` before you open a pull request.
+Run `cargo xtask check` before you open a pull request. It also checks the
+desktop app in `app/`, which is its own Cargo project and is not part of the
+root workspace, so it needs Node.js (see Getting started).
 CI runs the same command on Windows, Linux and macOS for every pull request
 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 

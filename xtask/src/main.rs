@@ -5,7 +5,7 @@
 //! Run from anywhere in the repo:
 //!
 //! ```text
-//! cargo xtask setup | doctor | recap | check | help
+//! cargo xtask setup | doctor | recap | check | check-app | help
 //! ```
 //!
 //! Everyday work stays plain Cargo: `cargo build`, `cargo run -r`, `cargo test`.
@@ -31,7 +31,14 @@ const COMMANDS: &[(&str, &str)] = &[
         "recap",
         "Start of the day: latest code, Rust update check, tool check, build",
     ),
-    ("check", "Run the same checks as CI: format, lint, test"),
+    (
+        "check",
+        "Run the same checks as CI: format, lint, test, then the desktop app",
+    ),
+    (
+        "check-app",
+        "Only the desktop app in app/: npm build, then format, lint, test",
+    ),
     ("help", "Show this list"),
 ];
 
@@ -46,6 +53,7 @@ fn main() -> ExitCode {
         "doctor" => doctor(),
         "recap" => recap(),
         "check" => check(),
+        "check-app" => check_app(),
         "help" | "-h" | "--help" => {
             help();
             Ok(())
@@ -72,7 +80,7 @@ fn repo_root() -> PathBuf {
 fn help() {
     println!("Usage: cargo xtask <command>\n");
     for (name, text) in COMMANDS {
-        println!("  {name:<8} {text}");
+        println!("  {name:<10} {text}");
     }
     println!(
         "\nEveryday commands are plain Cargo: cargo build, cargo run -r, cargo test, cargo fmt, cargo lint."
@@ -359,7 +367,13 @@ fn recap() -> Result {
 
 // ---------------------------------------------------------------- check
 
+/// Everything CI checks: the root workspace first, then the desktop app.
 fn check() -> Result {
+    check_workspace()?;
+    check_app()
+}
+
+fn check_workspace() -> Result {
     let cargo = cargo();
     run(&cargo, &["fmt", "--all", "--check"])?;
     run(
@@ -374,6 +388,43 @@ fn check() -> Result {
         ],
     )?;
     run(&cargo, &["test", "--workspace"])
+}
+
+/// The desktop app in app/. It is its own npm project and its own Cargo
+/// workspace (app/src-tauri), so the workspace checks above never reach it.
+fn check_app() -> Result {
+    if !on_path("npm") {
+        return Err(
+            "Node.js (npm) is missing, and the desktop app checks need it. Run: cargo xtask doctor"
+                .to_string(),
+        );
+    }
+    let app = Path::new("app");
+    let npm = npm();
+    run_in(app, npm, &["ci"])?;
+    run_in(app, npm, &["run", "build"])?;
+
+    let tauri = app.join("src-tauri");
+    let cargo = cargo();
+    run_in(&tauri, &cargo, &["fmt", "--check"])?;
+    run_in(
+        &tauri,
+        &cargo,
+        &[
+            "clippy",
+            "--locked",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
+    run_in(&tauri, &cargo, &["test", "--locked"])
+}
+
+/// npm is a batch file on Windows, and Command only finds it by its full name.
+fn npm() -> &'static str {
+    if cfg!(windows) { "npm.cmd" } else { "npm" }
 }
 
 // ---------------------------------------------------------------- .dependencies
@@ -517,13 +568,24 @@ fn cargo() -> String {
 
 /// Runs a program with its output shown, and fails if it fails.
 fn run(program: &str, args: &[&str]) -> Result {
+    run_in(Path::new("."), program, args)
+}
+
+/// Like `run`, in another folder of the repo.
+fn run_in(dir: &Path, program: &str, args: &[&str]) -> Result {
     let name = short_name(program);
+    let place = if dir == Path::new(".") {
+        String::new()
+    } else {
+        format!("   (in {})", dir.display())
+    };
     println!(
         "{}",
-        paint(Color::Dim, &format!("> {name} {}", args.join(" ")))
+        paint(Color::Dim, &format!("> {name} {}{place}", args.join(" ")))
     );
     let status = Command::new(program)
         .args(args)
+        .current_dir(dir)
         .status()
         .map_err(|e| format!("Could not start {name}: {e}"))?;
     if status.success() {
