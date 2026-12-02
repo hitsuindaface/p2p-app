@@ -1,0 +1,4 @@
+# Share the build folder with the root workspace, so libp2p, SQLCipher and OpenSSL
+# are compiled once for both. Applies when cargo runs from app/ (npm run tauri ...).
+[build]
+target-dir = "../target"
