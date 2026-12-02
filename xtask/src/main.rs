@@ -101,6 +101,7 @@ fn setup() -> Result {
         }
     }
     setup_rust()?;
+    advise_node()?;
     println!(
         "\nSetup done. If anything was installed just now, open a new terminal before you build."
     );
@@ -200,6 +201,39 @@ fn setup_rust() -> Result {
     Ok(())
 }
 
+/// Setup does not install Node.js on Linux and macOS: apt and Homebrew can give
+/// a version that is too old for Vite. If Node.js is missing or too old, this
+/// prints how to get a good one, and setup carries on.
+fn advise_node() -> Result {
+    let minimum = node_minimum()?;
+    let found = node_version();
+    if let Some(version) = found.as_deref().filter(|v| node_version_ok(v, minimum)) {
+        println!("Node.js {version} is installed.");
+        return Ok(());
+    }
+    let problem = match &found {
+        Some(version) => format!("Node.js {version} is too old"),
+        None => "Node.js is missing".to_string(),
+    };
+    note(&format!(
+        "{problem}. The desktop app needs Node.js {}.{} or newer (20.19 or a newer 20.x also works).",
+        minimum.0, minimum.1
+    ));
+    if cfg!(windows) {
+        if found.is_none() {
+            note("If setup just installed it, open a new terminal and run: cargo xtask doctor");
+        } else {
+            note("Install a newer one with: winget install --id OpenJS.NodeJS.LTS --exact");
+        }
+    } else {
+        note("apt and Homebrew can install a version that is too old, so use nvm:");
+        note("  1. Install nvm: https://github.com/nvm-sh/nvm#installing-and-updating");
+        note("  2. In a new terminal: nvm install 22");
+        note("  3. Check with: cargo xtask doctor");
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- doctor
 
 fn doctor() -> Result {
@@ -248,6 +282,20 @@ fn checklist() -> Result<Vec<(String, bool)>> {
         }
         _ => {}
     }
+    let minimum = node_minimum()?;
+    let found = node_version();
+    let ok = found
+        .as_deref()
+        .is_some_and(|v| node_version_ok(v, minimum));
+    items.push((
+        format!(
+            "Node.js {}.{} or newer (found: {})",
+            minimum.0,
+            minimum.1,
+            found.as_deref().unwrap_or("none")
+        ),
+        ok,
+    ));
     Ok(items)
 }
 
@@ -393,9 +441,24 @@ fn check_workspace() -> Result {
 /// The desktop app in app/. It is its own npm project and its own Cargo
 /// workspace (app/src-tauri), so the workspace checks above never reach it.
 fn check_app() -> Result {
+    let minimum = node_minimum()?;
+    match node_version() {
+        Some(version) if node_version_ok(&version, minimum) => {}
+        Some(version) => {
+            return Err(format!(
+                "Node.js {version} is too old for the desktop app checks. Run: cargo xtask doctor"
+            ));
+        }
+        None => {
+            return Err(
+                "Node.js is missing, and the desktop app checks need it. Run: cargo xtask doctor"
+                    .to_string(),
+            );
+        }
+    }
     if !on_path("npm") {
         return Err(
-            "Node.js (npm) is missing, and the desktop app checks need it. Run: cargo xtask doctor"
+            "npm is missing, and the desktop app checks need it. Run: cargo xtask doctor"
                 .to_string(),
         );
     }
@@ -475,6 +538,44 @@ fn winget_entries() -> Result<Vec<(String, Option<String>)>> {
         .collect())
 }
 
+/// The lowest accepted Node.js version from the [node] section, as (major, minor).
+fn node_minimum() -> Result<(u32, u32)> {
+    let text = first_words(section("node")?)
+        .into_iter()
+        .next()
+        .ok_or("The [node] section of .dependencies is empty.")?;
+    parse_version(&text)
+        .map(|(major, minor, _)| (major, minor))
+        .ok_or_else(|| format!("Cannot read the Node.js version '{text}' in .dependencies."))
+}
+
+// ---------------------------------------------------------------- Node.js
+
+/// Vite accepts Node 20 from 20.19 on (its range is ^20.19.0 || >=22.12.0).
+const NODE_20_MINIMUM: (u32, u32) = (20, 19);
+
+/// The installed Node.js version as `node --version` prints it, like "v22.12.0".
+fn node_version() -> Option<String> {
+    output("node", &["--version"])
+}
+
+/// Whether a Node.js version is at least `minimum`, or 20.19 or a newer 20.x.
+fn node_version_ok(version: &str, minimum: (u32, u32)) -> bool {
+    let Some((major, minor, _)) = parse_version(version) else {
+        return false;
+    };
+    (major, minor) >= minimum || (major == NODE_20_MINIMUM.0 && minor >= NODE_20_MINIMUM.1)
+}
+
+/// "v22.12.0", "22.12" or "22" as (major, minor, patch). Missing parts are 0.
+fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = text.trim().trim_start_matches('v').split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().map_or(Some(0), |p| p.parse().ok())?;
+    let patch = parts.next().map_or(Some(0), |p| p.parse().ok())?;
+    Some((major, minor, patch))
+}
+
 // ---------------------------------------------------------------- what is installed
 
 fn apt_installed(package: &str) -> bool {
@@ -507,6 +608,7 @@ fn winget_installed(id: &str) -> bool {
         "Git.Git" => on_path("git"),
         "Rustlang.Rustup" => on_path("rustup"),
         "StrawberryPerl.StrawberryPerl" => on_path("perl"),
+        "OpenJS.NodeJS.LTS" => on_path("node"),
         "Microsoft.VisualStudio.2022.BuildTools" => msvc_installed(),
         _ => succeeds(
             "winget",
@@ -694,5 +796,39 @@ mod tests {
                 .iter()
                 .all(|(id, _)| !id.contains('#') && !id.contains(' '))
         );
+        assert!(winget.iter().any(|(id, _)| id == "OpenJS.NodeJS.LTS"));
+        assert_eq!(node_minimum().unwrap(), (22, 12));
+    }
+
+    #[test]
+    fn node_versions_follow_vites_range() {
+        for (version, ok) in [
+            ("v18.20.4", false),
+            ("v20.18.0", false),
+            ("v20.19.0", true),
+            ("v20.20.1", true),
+            ("v21.7.3", false),
+            ("v22.11.0", false),
+            ("v22.12.0", true),
+            ("v23.0.0", true),
+            ("v24.0.0", true),
+            ("24.0.0", true),
+        ] {
+            assert_eq!(node_version_ok(version, (22, 12)), ok, "{version}");
+        }
+    }
+
+    #[test]
+    fn unreadable_node_versions_fail() {
+        for version in ["", "v", "node", "vx.y.z", "v22.x"] {
+            assert!(!node_version_ok(version, (22, 12)), "{version}");
+        }
+    }
+
+    #[test]
+    fn versions_parse_with_or_without_parts() {
+        assert_eq!(parse_version("v22.12.0"), Some((22, 12, 0)));
+        assert_eq!(parse_version("22.12"), Some((22, 12, 0)));
+        assert_eq!(parse_version("22"), Some((22, 0, 0)));
     }
 }

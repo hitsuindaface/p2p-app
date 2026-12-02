@@ -38,6 +38,19 @@ winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passi
 
 Open a new terminal afterwards so `cargo` is on your PATH.
 
+**Node.js 22 for the desktop app** (Linux, macOS and WSL)
+
+The desktop app in `app/` needs Node.js 22.12 or newer (20.19 also works), and
+`cargo xtask check` checks the app too. The versions from `apt` and Homebrew can
+be too old, so install Node with [nvm](https://github.com/nvm-sh/nvm#installing-and-updating),
+then in a new terminal:
+
+```bash
+nvm install 22
+```
+
+On Windows, `cargo xtask setup` in the next step installs Node.js LTS with `winget`.
+
 ### 2. Install everything else
 
 ```bash
@@ -46,7 +59,9 @@ cargo xtask setup
 
 This reads [`.dependencies`](.dependencies) and installs what your system needs:
 system libraries with `apt` on Linux, Xcode Command Line Tools on macOS, and
-Perl and WebView2 with `winget` on Windows. It skips anything already installed.
+Perl, WebView2 and Node.js with `winget` on Windows. It skips anything already
+installed. On Linux and macOS it does not install Node.js; it tells you how if
+Node is missing or too old.
 
 To check what is installed without changing anything:
 
