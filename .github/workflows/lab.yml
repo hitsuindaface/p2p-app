@@ -1,8 +1,10 @@
 # Runs the Docker test lab every night: two fresh nodes on a private network
-# find each other and chat (testlab/smoke.sh). See testlab/README.md.
+# find each other and chat (testlab/smoke.sh), then criterion C1 is measured
+# over 20 fresh runs (testlab/c1.py). See testlab/README.md.
 #
 # Scheduled runs only use main, so only reviewed code runs here.
-# The logs of both nodes are saved as the run artifact "testlab-results".
+# The logs and the C1 results are saved as the run artifact "testlab-results",
+# and the C1 summary table is shown on the run's summary page.
 
 name: lab
 
@@ -18,6 +20,7 @@ permissions:
 jobs:
   smoke:
     runs-on: ubuntu-latest
+    # Building the image takes about 4 minutes, the smoke test 1 and C1 about 10.
     timeout-minutes: 60
 
     steps:
@@ -25,6 +28,12 @@ jobs:
 
       - name: Lab smoke test
         run: bash testlab/smoke.sh
+
+      # Runs even when the smoke test failed, so a broken night still has numbers.
+      # Without --strict a failed criterion does not fail the job; the summary says PASS or FAIL.
+      - name: Measure criterion C1
+        if: always()
+        run: python3 testlab/c1.py --runs 20
 
       - name: Save the lab logs
         if: always()
