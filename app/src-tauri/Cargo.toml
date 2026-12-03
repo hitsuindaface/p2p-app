@@ -20,6 +20,7 @@ serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["sync"] }
 # Same version as the library, so PeerId and keys are the same types. Features come from p2p-app.
 libp2p = { version = "0.57.1", default-features = false }
+tauri-plugin-dialog = "~2.8"
 
 # Standalone on purpose: the app is not part of the root workspace, so the shared
 # Cargo.toml, CI and `cargo xtask check` stay as they are.

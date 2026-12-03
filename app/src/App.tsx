@@ -1,21 +1,49 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, errorText, isMock, type Peer, type Profile } from "./api";
+import {
+  api,
+  errorText,
+  isMock,
+  type OutgoingFile,
+  type Peer,
+  type Profile,
+  type VerifiedRecord,
+} from "./api";
 import { Onboarding } from "./components/Onboarding";
-import { Sidebar } from "./components/Sidebar";
+import { lookalikeOf, Sidebar, type ChatSummary } from "./components/Sidebar";
 import { ChatView, type ChatMessage } from "./components/ChatView";
+import { FindPeople } from "./components/FindPeople";
+import { SafetyNumber } from "./components/SafetyNumber";
+
+// Peers we already offered the safety number to on first contact. The web view's storage is
+// per profile, so this is too.
+const PROMPTED_KEY = "safety-prompted";
+const prompted = new Set<string>(JSON.parse(localStorage.getItem(PROMPTED_KEY) ?? "[]"));
+const markPrompted = (id: string) => {
+  prompted.add(id);
+  localStorage.setItem(PROMPTED_KEY, JSON.stringify([...prompted]));
+};
+
+const newKey = (prefix: string) => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 export default function App() {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [me, setMe] = useState<Peer | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
 
+  // Everyone seen this session: found by a search or written to us.
   const [peers, setPeers] = useState<Peer[]>([]);
   const [searching, setSearching] = useState(false);
   const [chats, setChats] = useState<Record<string, ChatMessage[]>>({});
   const [unread, setUnread] = useState<Record<string, number>>({});
   const [selected, setSelected] = useState<string | null>(null);
+  const [verified, setVerified] = useState<Record<string, VerifiedRecord>>({});
+  const [finding, setFinding] = useState(false);
+  const [safety, setSafety] = useState<{ peerId: string; firstContact: boolean } | null>(null);
+
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
+  // Which chat each running file transfer belongs to.
+  const transfers = useRef(new Map<string, string>());
 
   // Adds a peer or updates its name and LAN flag, keeping its place in the list.
   const upsertPeer = useCallback((p: Peer) => {
@@ -32,12 +60,15 @@ export default function App() {
     setChats((c) => ({ ...c, [peerId]: [...(c[peerId] ?? []), msg] }));
   }, []);
 
-  const updateMessage = useCallback((peerId: string, key: string, patch: Partial<ChatMessage>) => {
-    setChats((c) => ({
-      ...c,
-      [peerId]: (c[peerId] ?? []).map((m) => (m.key === key ? { ...m, ...patch } : m)),
-    }));
-  }, []);
+  const updateMessage = useCallback(
+    (peerId: string, key: string, patch: (m: ChatMessage) => Partial<ChatMessage>) => {
+      setChats((c) => ({
+        ...c,
+        [peerId]: (c[peerId] ?? []).map((m) => (m.key === key ? { ...m, ...patch(m) } : m)),
+      }));
+    },
+    [],
+  );
 
   useEffect(() => {
     api
@@ -49,6 +80,14 @@ export default function App() {
       .catch((e) => setFatal(errorText(e)));
   }, []);
 
+  useEffect(() => {
+    if (!me) return;
+    api
+      .getVerified()
+      .then(setVerified)
+      .catch((e) => setFatal(`Could not load verified contacts: ${errorText(e)}`));
+  }, [me]);
+
   useEffect(
     () =>
       api.subscribe({
@@ -57,7 +96,7 @@ export default function App() {
         message: (m) => {
           upsertPeer(m.from);
           addMessage(m.from.id, {
-            key: `in-${m.at}-${Math.random()}`,
+            key: newKey("in"),
             mine: false,
             text: m.text,
             at: m.at,
@@ -67,8 +106,15 @@ export default function App() {
             setUnread((u) => ({ ...u, [m.from.id]: (u[m.from.id] ?? 0) + 1 }));
           }
         },
+        fileProgress: (p) => {
+          const peerId = transfers.current.get(p.transferId);
+          if (!peerId) return;
+          updateMessage(peerId, p.transferId, (m) =>
+            m.file ? { file: { ...m.file, sent: Math.max(m.file.sent, p.sent) } } : {},
+          );
+        },
       }),
-    [upsertPeer, addMessage],
+    [upsertPeer, addMessage, updateMessage],
   );
 
   const search = useCallback(() => {
@@ -87,20 +133,92 @@ export default function App() {
   const select = (id: string) => {
     setSelected(id);
     setUnread((u) => ({ ...u, [id]: 0 }));
+    // First contact: offer to compare safety numbers once, unless already verified.
+    if (!verified[id] && !prompted.has(id)) {
+      markPrompted(id);
+      setSafety({ peerId: id, firstContact: true });
+    }
   };
 
-  const send = async (peerId: string, text: string, key = `out-${Date.now()}-${Math.random()}`) => {
+  const send = async (peerId: string, text: string, key = newKey("out")) => {
     if (!chats[peerId]?.some((m) => m.key === key)) {
       addMessage(peerId, { key, mine: true, text, at: Date.now(), status: "sending" });
     } else {
-      updateMessage(peerId, key, { status: "sending", error: undefined });
+      updateMessage(peerId, key, () => ({ status: "sending", error: undefined }));
     }
     try {
       await api.sendMessage(peerId, text);
-      updateMessage(peerId, key, { status: "sent" });
+      updateMessage(peerId, key, () => ({ status: "sent" }));
     } catch (e) {
-      updateMessage(peerId, key, { status: "failed", error: errorText(e) });
+      updateMessage(peerId, key, () => ({ status: "failed", error: errorText(e) }));
     }
+  };
+
+  // Sends the file, then its caption (if any) as a normal message.
+  // TODO(networking): carry the caption inside the file offer once that exists, so the
+  // receiver sees both as one message.
+  const sendFile = async (peerId: string, file: OutgoingFile, caption = "", key = newKey("file")) => {
+    const existing = chats[peerId]?.find((m) => m.key === key);
+    const fileDone = existing?.file?.done ?? false;
+    if (!existing) {
+      addMessage(peerId, {
+        key,
+        mine: true,
+        text: caption,
+        file: { name: file.name, size: file.size, sent: 0, source: file },
+        at: Date.now(),
+        status: "sending",
+      });
+    } else {
+      updateMessage(peerId, key, (m) => ({
+        status: "sending",
+        error: undefined,
+        file: m.file && (fileDone ? m.file : { ...m.file, sent: 0 }),
+      }));
+    }
+    try {
+      if (!fileDone) {
+        transfers.current.set(key, peerId);
+        try {
+          await api.sendFile(peerId, file, key);
+        } finally {
+          transfers.current.delete(key);
+        }
+        updateMessage(peerId, key, (m) => ({
+          file: m.file && { ...m.file, sent: m.file.size, done: true },
+        }));
+      }
+      if (caption) await api.sendMessage(peerId, caption);
+      updateMessage(peerId, key, (m) => ({
+        status: "sent",
+        // Everything is with the peer now; no need to keep the file for a retry.
+        file: m.file && { ...m.file, source: undefined },
+      }));
+    } catch (e) {
+      updateMessage(peerId, key, () => ({ status: "failed", error: errorText(e) }));
+    }
+  };
+
+  // Files go one after another; the caption rides on the last one.
+  const sendFiles = async (peerId: string, files: OutgoingFile[], caption: string) => {
+    for (const [i, f] of files.entries()) {
+      await sendFile(peerId, f, i === files.length - 1 ? caption : "");
+    }
+  };
+
+  const retry = (peerId: string, m: ChatMessage) => {
+    if (m.file?.source) sendFile(peerId, m.file.source, m.text, m.key);
+    else if (!m.file) send(peerId, m.text, m.key);
+  };
+
+  const changeVerified = async (peer: Peer, on: boolean) => {
+    await api.setVerified(peer.id, peer.name, on);
+    setVerified((v) => {
+      const next = { ...v };
+      if (on) next[peer.id] = { name: peer.name, verifiedAt: Date.now() };
+      else delete next[peer.id];
+      return next;
+    });
   };
 
   if (fatal) {
@@ -117,26 +235,69 @@ export default function App() {
   if (!profile) return <div className="center muted">Loading…</div>;
   if (!me) return <Onboarding profile={profile} onStarted={setMe} />;
 
-  const peer = peers.find((p) => p.id === selected) ?? null;
+  const byId = new Map(peers.map((p) => [p.id, p]));
+  // Chats: anyone a message went to or came from, plus the one being started right now.
+  const chatIds = new Set(Object.keys(chats).filter((id) => chats[id].length > 0));
+  const activeIds = new Set(chatIds);
+  if (selected) activeIds.add(selected);
+  const summaries: ChatSummary[] = [...activeIds]
+    .map((id) => byId.get(id))
+    .filter((p): p is Peer => p !== undefined)
+    .map((p) => ({ peer: p, last: chats[p.id]?.at(-1) }))
+    .sort((a, b) => (b.last?.at ?? Infinity) - (a.last?.at ?? Infinity));
+
+  const peer = (selected && byId.get(selected)) || null;
+  const safetyPeer = safety ? byId.get(safety.peerId) : undefined;
+
   return (
     <div className="layout">
       {isMock && <div className="mock-banner">Mock backend: running outside Tauri</div>}
       <Sidebar
         me={me}
-        peers={peers}
+        chats={summaries}
+        verified={verified}
         unread={unread}
         selected={selected}
-        searching={searching}
-        onSearch={search}
         onSelect={select}
+        onFind={() => setFinding(true)}
       />
       <ChatView
         peer={peer}
         messages={peer ? (chats[peer.id] ?? []) : []}
         maxBytes={profile.maxMessageBytes}
+        verified={peer ? verified[peer.id] : undefined}
+        lookalike={peer ? lookalikeOf(peer, verified) : null}
         onSend={(text) => peer && send(peer.id, text)}
-        onRetry={(m) => peer && send(peer.id, m.text, m.key)}
+        onSendFiles={(files, caption) => peer && sendFiles(peer.id, files, caption)}
+        onRetry={(m) => peer && retry(peer.id, m)}
+        onShowSafety={() => peer && setSafety({ peerId: peer.id, firstContact: false })}
+        onFind={() => setFinding(true)}
       />
+
+      {finding && (
+        <FindPeople
+          peers={peers}
+          chatIds={chatIds}
+          verified={verified}
+          searching={searching}
+          onSearch={search}
+          onPick={(id) => {
+            setFinding(false);
+            select(id);
+          }}
+          onClose={() => setFinding(false)}
+        />
+      )}
+      {safety && safetyPeer && (
+        <SafetyNumber
+          me={me}
+          peer={safetyPeer}
+          record={verified[safetyPeer.id]}
+          firstContact={safety.firstContact}
+          onChange={(on) => changeVerified(safetyPeer, on)}
+          onClose={() => setSafety(null)}
+        />
+      )}
     </div>
   );
 }
