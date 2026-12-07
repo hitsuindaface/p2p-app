@@ -1,18 +1,27 @@
 use std::future::Future;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use libp2p::{Multiaddr, PeerId};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::networking::identity::{Identity, display_name, valid_username};
 use crate::networking::protocol::{CHUNK_SIZE, FileRequest, FileResponse, MAX_CAPTION};
 use crate::networking::{runner, swarm};
 
-// How long accept_file waits for a hole-punched connection before trying over the relay.
-const DIRECT_WAIT: Duration = Duration::from_secs(10);
+// Chunks requested at once while downloading; keeps the connection busy between round trips.
+const WINDOW: usize = 8;
+// Failed requests are asked again, waiting RETRY_WAIT longer each time up to MAX_RETRY_WAIT.
+// A download only gives up after GIVE_UP without any chunk arriving: longer than the relay
+// takes to allow new circuits again (about 2 minutes), so any size gets through, if slowly.
+const RETRY_WAIT: Duration = Duration::from_secs(1);
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
+const GIVE_UP: Duration = Duration::from_secs(180);
 
 // Relays the app uses unless told otherwise. Add, remove or move relays here.
 const DEFAULT_RELAYS: &[&str] = &["/dns4/p2p.miro.zip/tcp/47802"];
@@ -86,17 +95,17 @@ pub(super) enum Command {
         hash: [u8; 32],
         name: String,
         size: u64,
+        // Hash of each chunk as offered; a chunk that changed since is never sent.
+        chunks: Vec<[u8; 32]>,
         caption: String,
         reply: oneshot::Sender<io::Result<FileResponse>>,
         done: oneshot::Sender<io::Result<()>>,
     },
-    // `size` gets the offered size at once (None if there is no such offer); `direct` fires
-    // once there is a direct connection to the peer, after closing relayed ones.
+    // Replies with the offered size, or None if there is no such offer.
     Accept {
         peer: PeerId,
         hash: [u8; 32],
         size: oneshot::Sender<Option<u64>>,
-        direct: oneshot::Sender<()>,
     },
     File {
         peer: PeerId,
@@ -171,14 +180,24 @@ impl Node {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file"))?;
-        let (hash, size) = tokio::task::spawn_blocking({
+        let (hash, size, chunks) = tokio::task::spawn_blocking({
             let path = path.clone();
             move || -> io::Result<_> {
-                let mut hasher = blake3::Hasher::new();
-                hasher.update_reader(std::fs::File::open(&path)?)?;
+                let mut file = std::fs::File::open(&path)?;
+                let (mut size, mut chunks, mut buf) = (0, Vec::<[u8; 32]>::new(), Vec::new());
+                loop {
+                    buf.clear();
+                    let n = (&mut file).take(CHUNK_SIZE as u64).read_to_end(&mut buf)?;
+                    chunks.push(*blake3::hash(&buf).as_bytes());
+                    size += n as u64;
+                    if n < CHUNK_SIZE {
+                        break;
+                    }
+                }
                 Ok((
-                    *hasher.finalize().as_bytes(),
-                    std::fs::metadata(&path)?.len(),
+                    *blake3::hash(chunks.as_flattened()).as_bytes(),
+                    size,
+                    chunks,
                 ))
             }
         })
@@ -192,6 +211,7 @@ impl Node {
             hash,
             name,
             size,
+            chunks,
             caption: caption.to_string(),
             reply,
             done,
@@ -208,7 +228,7 @@ impl Node {
 
     // Downloads a file offered by `from` to `dest`, calling `progress` with the bytes received
     // so far and the total. It is written next to `dest` as `<name>.part` and only replaces
-    // `dest` once it matches the hash.
+    // `dest` once every chunk arrived and matched its hash.
     pub async fn accept_file(
         &self,
         from: PeerId,
@@ -217,19 +237,15 @@ impl Node {
         progress: impl FnMut(u64, u64),
     ) -> io::Result<()> {
         let (size, size_rx) = oneshot::channel();
-        let (direct, direct_rx) = oneshot::channel();
         self.command(Command::Accept {
             peer: from,
             hash,
             size,
-            direct,
         })?;
         let size = size_rx
             .await
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such offer"))?;
-        // The relay cuts connections after 128 KiB, so only small files get through without one.
-        let _ = tokio::time::timeout(DIRECT_WAIT, direct_rx).await;
         let mut part = dest.as_os_str().to_owned();
         part.push(".part");
         let file = tokio::fs::File::create_new(&part).await?;
@@ -251,49 +267,107 @@ impl Node {
         mut file: tokio::fs::File,
         mut progress: impl FnMut(u64, u64),
     ) -> io::Result<()> {
-        let bad = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);
-        let mut hasher = blake3::Hasher::new();
-        let mut offset = 0;
-        // At least one fetch, so the sender also hears about an empty file.
+        let count = size / CHUNK_SIZE as u64 + 1;
+        // Time of the last progress; Mutex rather than Cell so the future stays Send.
+        let last = Mutex::new(Instant::now());
+        let stalled = || last.lock().map_or(true, |t| t.elapsed() > GIVE_UP);
+        let list = self
+            .ask_until(from, FileRequest::Chunks { hash }, &stalled, |r| match r {
+                FileResponse::Chunks(list)
+                    if list.len() as u64 == count * 32
+                        && *blake3::hash(&list).as_bytes() == hash =>
+                {
+                    Some(list)
+                }
+                _ => None,
+            })
+            .await?;
+        let (chunks, _) = list.as_chunks::<32>();
+
+        // Sliding window: up to WINDOW chunks in flight, a new one asked as each arrives.
+        let mut in_flight = FuturesUnordered::new();
+        let (mut next, mut received) = (0, 0);
         loop {
-            let (reply, rx) = oneshot::channel();
-            self.command(Command::File {
-                peer: from,
-                request: FileRequest::Chunk { hash, offset },
-                reply,
-            })?;
-            let FileResponse::Chunk(data) = rx.await.map_err(io::Error::other)?? else {
-                return Err(io::Error::other("peer refused the file"));
-            };
-            if (data.is_empty() && offset < size)
-                || data.len() > CHUNK_SIZE
-                || offset + data.len() as u64 > size
-            {
-                return Err(bad("bad chunk"));
+            while in_flight.len() < WINDOW && next < chunks.len() {
+                let (index, expected) = (next as u64, chunks[next]);
+                let offset = index * CHUNK_SIZE as u64;
+                let len = (size - offset).min(CHUNK_SIZE as u64) as usize;
+                let request = FileRequest::Chunk { hash, index };
+                in_flight.push(async move {
+                    let data = self
+                        .ask_until(from, request, &stalled, |r| match r {
+                            FileResponse::Chunk(d)
+                                if d.len() == len && blake3::hash(&d).as_bytes() == &expected =>
+                            {
+                                Some(d)
+                            }
+                            _ => None,
+                        })
+                        .await?;
+                    io::Result::Ok((offset, data))
+                });
+                next += 1;
             }
-            hasher.update(&data);
-            file.write_all(&data).await?;
-            offset += data.len() as u64;
-            progress(offset, size);
-            if offset == size {
+            let Some(chunk) = in_flight.next().await else {
                 break;
+            };
+            let (offset, data) = chunk?;
+            file.seek(io::SeekFrom::Start(offset)).await?;
+            file.write_all(&data).await?;
+            if let Ok(mut t) = last.lock() {
+                *t = Instant::now();
             }
+            received += data.len() as u64;
+            progress(received, size);
         }
-        file.flush().await?;
-        if *hasher.finalize().as_bytes() != hash {
-            return Err(bad("file does not match its hash"));
+        file.flush().await
+    }
+
+    // Asks again, waiting a little longer each time, while the request fails or `accept`
+    // rejects the answer (a lost or damaged chunk), until `stalled`. A refusal ends it at once.
+    async fn ask_until<T>(
+        &self,
+        peer: PeerId,
+        request: FileRequest,
+        stalled: &impl Fn() -> bool,
+        accept: impl Fn(FileResponse) -> Option<T>,
+    ) -> io::Result<T> {
+        let mut wait = Duration::ZERO;
+        loop {
+            let last = match self.ask(peer, request.clone()).await {
+                Ok(FileResponse::Refused) => {
+                    return Err(io::Error::other(
+                        "peer refused the file, it may have changed since it was offered",
+                    ));
+                }
+                Ok(response) => match accept(response) {
+                    Some(v) => return Ok(v),
+                    None => io::Error::new(io::ErrorKind::InvalidData, "damaged data"),
+                },
+                Err(e) => e,
+            };
+            if stalled() {
+                return Err(last);
+            }
+            wait = (wait + RETRY_WAIT).min(MAX_RETRY_WAIT);
+            tokio::time::sleep(wait).await;
         }
-        Ok(())
+    }
+
+    async fn ask(&self, peer: PeerId, request: FileRequest) -> io::Result<FileResponse> {
+        let (reply, rx) = oneshot::channel();
+        self.command(Command::File {
+            peer,
+            request,
+            reply,
+        })?;
+        rx.await.map_err(io::Error::other)?
     }
 
     pub async fn decline_file(&self, from: PeerId, hash: [u8; 32]) -> io::Result<()> {
-        let (reply, rx) = oneshot::channel();
-        self.command(Command::File {
-            peer: from,
-            request: FileRequest::Decline { hash },
-            reply,
-        })?;
-        rx.await.map_err(io::Error::other)?.map(drop)
+        self.ask(from, FileRequest::Decline { hash })
+            .await
+            .map(drop)
     }
 
     fn command(&self, c: Command) -> io::Result<()> {

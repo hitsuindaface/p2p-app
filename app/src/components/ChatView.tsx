@@ -15,12 +15,10 @@ import { ShieldIcon } from "./FindPeople";
 export interface ChatFile {
   name: string;
   size: number;
-  // Bytes sent so far, while sending.
+  // Bytes sent or received so far.
   sent: number;
   // Kept so a failed send can be retried.
   source?: OutgoingFile;
-  // The file itself arrived; only the caption may still be on its way.
-  done?: boolean;
   // Incoming file the user has not accepted or declined yet.
   offer?: FileOffer;
   declined?: boolean;

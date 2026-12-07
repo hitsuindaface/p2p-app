@@ -171,9 +171,7 @@ export default function App() {
 
   // Offers the file with its caption; resolves once the peer has downloaded it.
   const sendFile = async (peerId: string, file: OutgoingFile, caption = "", key = newKey("file")) => {
-    const existing = chats[peerId]?.find((m) => m.key === key);
-    const fileDone = existing?.file?.done ?? false;
-    if (!existing) {
+    if (!chats[peerId]?.some((m) => m.key === key)) {
       addMessage(peerId, {
         key,
         mine: true,
@@ -186,28 +184,21 @@ export default function App() {
       updateMessage(peerId, key, (m) => ({
         status: "sending",
         error: undefined,
-        file: m.file && (fileDone ? m.file : { ...m.file, sent: 0 }),
+        file: m.file && { ...m.file, sent: 0 },
       }));
     }
+    transfers.current.set(key, peerId);
     try {
-      if (!fileDone) {
-        transfers.current.set(key, peerId);
-        try {
-          await api.sendFile(peerId, file, key, caption);
-        } finally {
-          transfers.current.delete(key);
-        }
-        updateMessage(peerId, key, (m) => ({
-          file: m.file && { ...m.file, sent: m.file.size, done: true },
-        }));
-      }
+      await api.sendFile(peerId, file, key, caption);
       updateMessage(peerId, key, (m) => ({
         status: "sent",
         // Everything is with the peer now; no need to keep the file for a retry.
-        file: m.file && { ...m.file, source: undefined },
+        file: m.file && { ...m.file, sent: m.file.size, source: undefined },
       }));
     } catch (e) {
       updateMessage(peerId, key, () => ({ status: "failed", error: errorText(e) }));
+    } finally {
+      transfers.current.delete(key);
     }
   };
 

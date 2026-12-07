@@ -1,4 +1,5 @@
 use std::io;
+use std::time::Duration;
 
 use futures::StreamExt;
 use libp2p::multiaddr::Protocol;
@@ -65,7 +66,15 @@ async fn main() -> io::Result<()> {
         )
         .map_err(io::Error::other)?
         .with_behaviour(|key| Behaviour {
-            relay: relay::Behaviour::new(key.public().to_peer_id(), relay::Config::default()),
+            relay: relay::Behaviour::new(
+                key.public().to_peer_id(),
+                // The defaults (128 KiB, 2 min per circuit) only fit chat; files need more.
+                relay::Config {
+                    max_circuit_bytes: 256 * 1024 * 1024,
+                    max_circuit_duration: Duration::from_secs(30 * 60),
+                    ..Default::default()
+                },
+            ),
             identify: identify::Behaviour::new(identify::Config::new(
                 "/p2penis-relay/1".into(),
                 key.public(),

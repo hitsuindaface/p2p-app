@@ -72,8 +72,8 @@ async fn file_offer_then_accept() {
     assert!(found.is_some(), "A did not find B on the LAN");
 
     let dir = tempfile::tempdir().unwrap();
-    // Several chunks plus a partial one, and an empty file.
-    let data: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+    // More chunks than fit in the window plus a partial one, and an empty file.
+    let data: Vec<u8> = (0..1_000_000u32).map(|i| i as u8).collect();
     for (name, bytes) in [("in.bin", &data[..]), ("empty.bin", &[][..])] {
         let src = dir.path().join(name);
         std::fs::write(&src, bytes).unwrap();
@@ -125,4 +125,16 @@ async fn file_offer_then_accept() {
     .expect("B got no offer");
     b.decline_file(a_id, hash).await.unwrap();
     assert!(done.await.is_err());
+
+    // A file changed after it was offered is not sent.
+    let (hash, _done) = a.offer_file(b_id, &src, "").await.unwrap();
+    common::wait_for(&mut b_events, MESSAGE_LIMIT, |e| {
+        matches!(e, Event::FileOffer { .. }).then_some(())
+    })
+    .await
+    .expect("B got no offer");
+    std::fs::write(&src, b"something private").unwrap();
+    let dest = dir.path().join("changed.bin");
+    assert!(b.accept_file(a_id, hash, &dest, |_, _| {}).await.is_err());
+    assert!(!dest.exists());
 }

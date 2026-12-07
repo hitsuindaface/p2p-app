@@ -6,6 +6,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { downloadDir, join } from "@tauri-apps/api/path";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 
@@ -139,7 +140,8 @@ const tauriApi: Api = {
   sendFile: (peerId, file, transferId, caption) =>
     invoke("send_file", { peerId, path: file.path, transferId, caption }),
   async acceptFile(offer, transferId) {
-    const path = await save({ defaultPath: offer.name });
+    // The backend already reduced the name to a plain file name.
+    const path = await save({ defaultPath: await join(await downloadDir(), offer.name) });
     if (!path) return false;
     await invoke("accept_file", { peerId: offer.from.id, hash: offer.hash, path, transferId });
     return true;

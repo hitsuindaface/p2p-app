@@ -7,7 +7,7 @@ pub const CHAT_PROTOCOL: StreamProtocol = StreamProtocol::new("/p2penis/chat/1")
 pub const BLOB_SIZE: usize = 1024;
 pub const MAX_PAYLOAD: usize = BLOB_SIZE - 2;
 pub const FILE_PROTOCOL: StreamProtocol = StreamProtocol::new("/p2penis/file/1");
-// Small enough to fit through a relay circuit (128 KiB by default) until DCUtR goes direct.
+// Small enough that a relay with default limits (128 KiB per circuit) still carries a chunk.
 pub const CHUNK_SIZE: usize = 64 * 1024;
 pub const MAX_FILE_NAME: usize = 255;
 pub const MAX_CAPTION: usize = MAX_PAYLOAD;
@@ -21,8 +21,10 @@ pub struct ChatRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatResponse;
 
-// A file is known by the blake3 hash of its contents. The receiver accepts an offer by
-// pulling chunks; the sender serves only files it offered to that peer.
+// A file is split into CHUNK_SIZE chunks (always size / CHUNK_SIZE + 1, the last one possibly
+// empty) and known by the blake3 hash of its chunk hashes. The receiver accepts an offer by
+// fetching the chunk hashes, then the chunks, checking each; the sender serves only files it
+// offered to that peer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FileRequest {
     Offer {
@@ -32,9 +34,12 @@ pub enum FileRequest {
         size: u64,
         caption: String,
     },
+    Chunks {
+        hash: [u8; 32],
+    },
     Chunk {
         hash: [u8; 32],
-        offset: u64,
+        index: u64,
     },
     Decline {
         hash: [u8; 32],
@@ -45,6 +50,8 @@ pub enum FileRequest {
 pub enum FileResponse {
     Ok,
     Chunk(#[serde(with = "serde_bytes")] Vec<u8>),
+    // The chunk hashes, 32 bytes each, back to back.
+    Chunks(#[serde(with = "serde_bytes")] Vec<u8>),
     Refused,
 }
 

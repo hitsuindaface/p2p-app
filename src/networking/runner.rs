@@ -25,6 +25,9 @@ use crate::networking::swarm::{Behaviour, BehaviourEvent, current_hour, provider
 // A search ends after this even if DHT queries are still running.
 const SEARCH_WAIT: Duration = Duration::from_secs(10);
 const RELAY_RETRY: Duration = Duration::from_secs(30);
+// A started transfer fails on the sending side if the receiver asks for nothing for this long;
+// as long as the receiver's own give-up time, which outlasts the relay's circuit rate limit.
+const TRANSFER_STALL: Duration = Duration::from_secs(180);
 
 pub(super) fn spawn(
     swarm: Swarm<Behaviour>,
@@ -52,7 +55,6 @@ pub(super) fn spawn(
         offers: HashMap::new(),
         incoming: HashMap::new(),
         conns: HashMap::new(),
-        direct_waits: HashMap::new(),
         dial_errors: HashMap::new(),
     };
     tokio::spawn(runner.run(commands_rx));
@@ -62,7 +64,13 @@ pub(super) fn spawn(
 struct Offer {
     path: PathBuf,
     size: u64,
-    // Resolved once the receiver has fetched the last chunk, or declined.
+    chunks: Vec<[u8; 32]>,
+    // Chunks the receiver has fetched at least once, and their bytes.
+    served: HashSet<u64>,
+    sent: u64,
+    // When the receiver last fetched something; None until they accept.
+    last_fetch: Option<Instant>,
+    // Resolved once the receiver has fetched every chunk, or declined.
     done: Option<oneshot::Sender<io::Result<()>>>,
 }
 
@@ -92,7 +100,6 @@ struct Runner {
     incoming: HashMap<(PeerId, [u8; 32]), u64>,
     // Open connections per peer, with whether each goes through a relay.
     conns: HashMap<PeerId, Vec<(ConnectionId, bool)>>,
-    direct_waits: HashMap<PeerId, Vec<oneshot::Sender<()>>>,
     // Last reason a dial to a peer failed; request_response only reports "failed to dial".
     dial_errors: HashMap<PeerId, String>,
 }
@@ -107,6 +114,7 @@ impl Runner {
                 _ = search_tick.tick() => {
                     self.end_search_if_done();
                     self.rotate_key();
+                    self.fail_stalled();
                 }
                 cmd = commands.recv() => match cmd {
                     Some(cmd) => self.command(cmd),
@@ -193,6 +201,7 @@ impl Runner {
                 hash,
                 name,
                 size,
+                chunks,
                 caption,
                 reply,
                 done,
@@ -200,6 +209,10 @@ impl Runner {
                 let offer = Offer {
                     path,
                     size,
+                    chunks,
+                    served: HashSet::new(),
+                    sent: 0,
+                    last_fetch: None,
                     done: Some(done),
                 };
                 self.offers.insert((to, hash), offer);
@@ -214,31 +227,8 @@ impl Runner {
                 let id = self.swarm.behaviour_mut().file.send_request(&to, request);
                 self.file_sends.insert(id, (to, reply));
             }
-            Command::Accept {
-                peer,
-                hash,
-                size,
-                direct,
-            } => {
-                let offered = self.incoming.get(&(peer, hash)).copied();
-                let _ = size.send(offered);
-                if offered.is_none() {
-                    return;
-                }
-                let waits = self.direct_waits.entry(peer).or_default();
-                waits.retain(|w| !w.is_closed());
-                waits.push(direct);
-                if self
-                    .conns
-                    .get(&peer)
-                    .is_some_and(|c| c.iter().any(|(_, r)| !r))
-                {
-                    self.go_direct(peer);
-                } else {
-                    // A relayed connection makes DCUtR try a hole punch.
-                    self.add_relay_addresses(peer);
-                    let _ = self.swarm.dial(peer);
-                }
+            Command::Accept { peer, hash, size } => {
+                let _ = size.send(self.incoming.get(&(peer, hash)).copied());
             }
             Command::File {
                 peer,
@@ -255,18 +245,25 @@ impl Runner {
         }
     }
 
-    // Requests are spread over all connections to a peer, so drop the relayed ones.
-    fn go_direct(&mut self, peer: PeerId) {
-        let Some(waits) = self.direct_waits.remove(&peer) else {
+    // Requests are spread over all connections to a peer, so once one got through a direct
+    // connection, drop the relayed ones. Only then: a hole-punched connection can come up and
+    // still carry nothing.
+    fn direct_works<Req, Res>(&mut self, event: &request_response::Event<Req, Res>) {
+        let request_response::Event::Message {
+            peer,
+            connection_id,
+            ..
+        } = event
+        else {
             return;
         };
-        for (id, relayed) in self.conns.get(&peer).into_iter().flatten() {
-            if *relayed {
+        let Some(conns) = self.conns.get(peer) else {
+            return;
+        };
+        if conns.contains(&(*connection_id, false)) {
+            for (id, _) in conns.iter().filter(|(_, relayed)| *relayed) {
                 self.swarm.close_connection(*id);
             }
-        }
-        for w in waits {
-            let _ = w.send(());
         }
     }
 
@@ -294,9 +291,6 @@ impl Runner {
                     .entry(peer_id)
                     .or_default()
                     .push((connection_id, relayed));
-                if !relayed {
-                    self.go_direct(peer_id);
-                }
                 if let Some(addr) = self.relay_dials.remove(&connection_id) {
                     let circuit = addr
                         .clone()
@@ -419,8 +413,14 @@ impl Runner {
                 }
                 self.end_search_if_done();
             }
-            SwarmEvent::Behaviour(BehaviourEvent::Chat(event)) => self.chat_event(event),
-            SwarmEvent::Behaviour(BehaviourEvent::File(event)) => self.file_event(event),
+            SwarmEvent::Behaviour(BehaviourEvent::Chat(event)) => {
+                self.direct_works(&event);
+                self.chat_event(event)
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::File(event)) => {
+                self.direct_works(&event);
+                self.file_event(event)
+            }
             _ => {}
         }
     }
@@ -508,26 +508,45 @@ impl Runner {
         }
     }
 
-    fn serve_chunk(&mut self, peer: PeerId, hash: [u8; 32], offset: u64) -> FileResponse {
+    fn serve_chunk(&mut self, peer: PeerId, hash: [u8; 32], index: u64) -> FileResponse {
         let Some(offer) = self.offers.get_mut(&(peer, hash)) else {
             return FileResponse::Refused;
         };
-        let Ok(data) = read_chunk(&offer.path, offset) else {
+        let Some(data) = offer.chunks.get(index as usize).and_then(|p| {
+            read_chunk(&offer.path, index)
+                .ok()
+                .filter(|d| blake3::hash(d).as_bytes() == p)
+        }) else {
             return FileResponse::Refused;
         };
-        let sent = offset + data.len() as u64;
-        let _ = self.events.send(Event::FileProgress {
-            to: peer,
-            hash,
-            sent,
-            total: offer.size,
-        });
-        if sent >= offer.size
+        offer.last_fetch = Some(Instant::now());
+        if offer.served.insert(index) {
+            offer.sent += data.len() as u64;
+            let _ = self.events.send(Event::FileProgress {
+                to: peer,
+                hash,
+                sent: offer.sent,
+                total: offer.size,
+            });
+        }
+        if offer.served.len() == offer.chunks.len()
             && let Some(done) = offer.done.take()
         {
             let _ = done.send(Ok(()));
         }
         FileResponse::Chunk(data)
+    }
+
+    fn fail_stalled(&mut self) {
+        for offer in self.offers.values_mut() {
+            if offer
+                .last_fetch
+                .is_some_and(|t| t.elapsed() > TRANSFER_STALL)
+                && let Some(done) = offer.done.take()
+            {
+                let _ = done.send(Err(io::Error::other("transfer stalled, peer unreachable")));
+            }
+        }
     }
 
     fn file_event(&mut self, event: request_response::Event<FileRequest, FileResponse>) {
@@ -547,6 +566,7 @@ impl Runner {
                             if name.len() > MAX_FILE_NAME || caption.len() > MAX_CAPTION {
                                 FileResponse::Refused
                             } else {
+                                let name = safe_file_name(&name);
                                 self.incoming.insert((peer, hash), size);
                                 let username = Some(username).filter(valid_username).flatten();
                                 if let Some(name) = &username {
@@ -567,7 +587,14 @@ impl Runner {
                                 FileResponse::Ok
                             }
                         }
-                        FileRequest::Chunk { hash, offset } => self.serve_chunk(peer, hash, offset),
+                        FileRequest::Chunks { hash } => match self.offers.get_mut(&(peer, hash)) {
+                            Some(offer) => {
+                                offer.last_fetch = Some(Instant::now());
+                                FileResponse::Chunks(offer.chunks.concat())
+                            }
+                            None => FileResponse::Refused,
+                        },
+                        FileRequest::Chunk { hash, index } => self.serve_chunk(peer, hash, index),
                         FileRequest::Decline { hash } => {
                             if let Some(done) =
                                 self.offers.remove(&(peer, hash)).and_then(|o| o.done)
@@ -613,12 +640,35 @@ impl Runner {
 }
 
 // Blocks the runner for one small read; fine for local disks.
-fn read_chunk(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
+fn read_chunk(path: &Path, index: u64) -> io::Result<Vec<u8>> {
     let mut file = std::fs::File::open(path)?;
-    file.seek(SeekFrom::Start(offset))?;
+    file.seek(SeekFrom::Start(index * CHUNK_SIZE as u64))?;
     let mut buf = Vec::with_capacity(CHUNK_SIZE);
     file.take(CHUNK_SIZE as u64).read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+// The name is only a suggestion from the peer: keep the last path part, drop characters that
+// hide or reorder text, and avoid names Windows rejects or that hide the file.
+fn safe_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let clean: String = base
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        })
+        .map(|c| if ":*?\"<>|".contains(c) { '_' } else { c })
+        .collect();
+    let clean = clean
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' ']);
+    if clean.is_empty() {
+        "file".into()
+    } else {
+        clean.into()
+    }
 }
 
 fn dial_reason(error: &str) -> String {
@@ -670,6 +720,23 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_names() {
+        for (name, safe) in [
+            ("photo.jpg", "photo.jpg"),
+            ("../../.bashrc", "bashrc"),
+            ("/home/x/.ssh/authorized_keys", "authorized_keys"),
+            ("..\\..\\evil.exe", "evil.exe"),
+            ("invoice\u{202E}fdp.exe", "invoicefdp.exe"),
+            ("a:b?.txt", "a_b_.txt"),
+            ("..", "file"),
+            ("", "file"),
+            ("name. ", "name"),
+        ] {
+            assert_eq!(safe_file_name(name), safe, "{name:?}");
+        }
+    }
 
     #[test]
     fn public_addresses() {
