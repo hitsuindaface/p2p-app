@@ -108,6 +108,14 @@ fn print_event(ev: Event, peers: &Mutex<Vec<Peer>>) {
             0 => println!("nobody found"),
             n => println!("search done, {n} found"),
         },
+        Event::FileOffer {
+            from, name, size, ..
+        } => println!(
+            "{} offers file {} ({size} bytes)",
+            clean(&from.name()),
+            clean(&name)
+        ),
+        Event::FileProgress { .. } => {}
         Event::Message { from, data } => {
             println!(
                 "{}: {}",

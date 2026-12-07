@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { api, byteLength, errorText, formatBytes, type OutgoingFile, type Peer, type VerifiedRecord } from "../api";
+import {
+  api,
+  byteLength,
+  errorText,
+  formatBytes,
+  type FileOffer,
+  type OutgoingFile,
+  type Peer,
+  type VerifiedRecord,
+} from "../api";
 import { Avatar } from "./Avatar";
 import { ShieldIcon } from "./FindPeople";
 
@@ -12,6 +21,9 @@ export interface ChatFile {
   source?: OutgoingFile;
   // The file itself arrived; only the caption may still be on its way.
   done?: boolean;
+  // Incoming file the user has not accepted or declined yet.
+  offer?: FileOffer;
+  declined?: boolean;
 }
 
 export interface ChatMessage {
@@ -36,13 +48,27 @@ interface Props {
   // Sends the files, with the text as a caption on the last one.
   onSendFiles(files: OutgoingFile[], caption: string): void;
   onRetry(m: ChatMessage): void;
+  onAccept(m: ChatMessage): void;
+  onDecline(m: ChatMessage): void;
   onShowSafety(): void;
   onFind(): void;
 }
 
 export function ChatView(props: Props) {
-  const { peer, messages, maxBytes, verified, lookalike, onSend, onSendFiles, onRetry, onShowSafety, onFind } =
-    props;
+  const {
+    peer,
+    messages,
+    maxBytes,
+    verified,
+    lookalike,
+    onSend,
+    onSendFiles,
+    onRetry,
+    onAccept,
+    onDecline,
+    onShowSafety,
+    onFind,
+  } = props;
   const [draft, setDraft] = useState("");
   const [dragging, setDragging] = useState(false);
   const [pickError, setPickError] = useState<string | null>(null);
@@ -178,7 +204,18 @@ export function ChatView(props: Props) {
         )}
         {messages.map((m) => (
           <div key={m.key} className={`bubble ${m.mine ? "mine" : "theirs"} ${m.status}`}>
-            {m.file && <FileCard file={m.file} status={m.status} />}
+            {m.file && <FileCard file={m.file} status={m.status} mine={m.mine} />}
+            {m.file?.offer && (
+              <div className="small">
+                <button className="small" onClick={() => onAccept(m)}>
+                  Accept
+                </button>{" "}
+                <button className="ghost small" onClick={() => onDecline(m)}>
+                  Decline
+                </button>
+              </div>
+            )}
+            {m.file?.declined && <div className="small muted">Declined</div>}
             {m.text && <div className={`text ${m.file ? "caption" : ""}`}>{m.text}</div>}
             <div className="meta small">
               {time(m.at)}
@@ -260,7 +297,7 @@ export function ChatView(props: Props) {
   );
 }
 
-function FileCard({ file, status }: { file: ChatFile; status: ChatMessage["status"] }) {
+function FileCard({ file, status, mine }: { file: ChatFile; status: ChatMessage["status"]; mine: boolean }) {
   const pct = file.size > 0 ? Math.min(100, Math.round((file.sent / file.size) * 100)) : 0;
   return (
     <div className="file-card">
@@ -272,7 +309,11 @@ function FileCard({ file, status }: { file: ChatFile; status: ChatMessage["statu
           {file.name}
         </span>
         <span className="small muted">
-          {status === "sending" ? `${formatBytes(file.sent)} of ${formatBytes(file.size)}` : formatBytes(file.size)}
+          {status !== "sending"
+            ? formatBytes(file.size)
+            : mine && file.sent === 0
+              ? `${formatBytes(file.size)} · waiting for them to accept`
+              : `${formatBytes(file.sent)} of ${formatBytes(file.size)}`}
         </span>
         {status === "sending" && (
           <span className="progress" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>

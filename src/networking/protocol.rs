@@ -6,6 +6,11 @@ use serde::{Deserialize, Serialize};
 pub const CHAT_PROTOCOL: StreamProtocol = StreamProtocol::new("/p2penis/chat/1");
 pub const BLOB_SIZE: usize = 1024;
 pub const MAX_PAYLOAD: usize = BLOB_SIZE - 2;
+pub const FILE_PROTOCOL: StreamProtocol = StreamProtocol::new("/p2penis/file/1");
+// Small enough to fit through a relay circuit (128 KiB by default) until DCUtR goes direct.
+pub const CHUNK_SIZE: usize = 64 * 1024;
+pub const MAX_FILE_NAME: usize = 255;
+pub const MAX_CAPTION: usize = MAX_PAYLOAD;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatRequest {
@@ -15,6 +20,33 @@ pub struct ChatRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatResponse;
+
+// A file is known by the blake3 hash of its contents. The receiver accepts an offer by
+// pulling chunks; the sender serves only files it offered to that peer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FileRequest {
+    Offer {
+        username: Option<String>,
+        hash: [u8; 32],
+        name: String,
+        size: u64,
+        caption: String,
+    },
+    Chunk {
+        hash: [u8; 32],
+        offset: u64,
+    },
+    Decline {
+        hash: [u8; 32],
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FileResponse {
+    Ok,
+    Chunk(#[serde(with = "serde_bytes")] Vec<u8>),
+    Refused,
+}
 
 // Blob layout: u16 payload length, payload, zero padding up to BLOB_SIZE.
 pub fn encode_blob(payload: &[u8]) -> io::Result<Vec<u8>> {

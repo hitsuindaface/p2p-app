@@ -3783,6 +3783,7 @@ dependencies = [
 name = "p2p-desktop"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "libp2p",
  "p2p-app",
  "serde",

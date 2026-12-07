@@ -7,7 +7,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 export interface Peer {
   id: string;
@@ -49,6 +49,17 @@ export interface OutgoingFile {
   blob?: File;
 }
 
+// A peer wants to send us a file; nothing is downloaded until we accept.
+export interface FileOffer {
+  from: Peer;
+  // Identifies the file; pass it back to acceptFile or declineFile.
+  hash: string;
+  name: string;
+  size: number;
+  caption: string;
+  at: number;
+}
+
 export interface FileProgress {
   transferId: string;
   sent: number;
@@ -59,6 +70,7 @@ export interface Handlers {
   peerFound(peer: Peer): void;
   searchDone(): void;
   message(msg: IncomingMessage): void;
+  fileOffer(offer: FileOffer): void;
   fileProgress(p: FileProgress): void;
 }
 
@@ -85,9 +97,14 @@ export interface Api {
 
   // Empty when the user cancels.
   pickFiles(): Promise<OutgoingFile[]>;
-  // Progress arrives through Handlers.fileProgress with this transferId. Resolves once the
-  // peer has the whole file.
-  sendFile(peerId: string, file: OutgoingFile, transferId: string): Promise<void>;
+  // Offers the file with the caption. Progress arrives through Handlers.fileProgress with this
+  // transferId once the peer accepts. Resolves once the peer has the whole file; fails if
+  // they decline.
+  sendFile(peerId: string, file: OutgoingFile, transferId: string, caption: string): Promise<void>;
+  // Asks where to save, then downloads with progress under transferId. Resolves false if the
+  // user cancelled the save dialog.
+  acceptFile(offer: FileOffer, transferId: string): Promise<boolean>;
+  declineFile(offer: FileOffer): Promise<void>;
   onFileDrop(h: DropHandlers): () => void;
 }
 
@@ -104,6 +121,7 @@ const tauriApi: Api = {
       listen<Peer>("peer-found", (e) => h.peerFound(e.payload)),
       listen("search-done", () => h.searchDone()),
       listen<IncomingMessage>("message", (e) => h.message(e.payload)),
+      listen<FileOffer>("file-offer", (e) => h.fileOffer(e.payload)),
       listen<FileProgress>("file-progress", (e) => h.fileProgress(e.payload)),
     ];
     return () => pending.forEach((p) => p.then((off) => off()));
@@ -118,8 +136,15 @@ const tauriApi: Api = {
     if (!picked) return [];
     return fileInfo(Array.isArray(picked) ? picked : [picked]);
   },
-  sendFile: (peerId, file, transferId) =>
-    invoke("send_file", { peerId, path: file.path, transferId }),
+  sendFile: (peerId, file, transferId, caption) =>
+    invoke("send_file", { peerId, path: file.path, transferId, caption }),
+  async acceptFile(offer, transferId) {
+    const path = await save({ defaultPath: offer.name });
+    if (!path) return false;
+    await invoke("accept_file", { peerId: offer.from.id, hash: offer.hash, path, transferId });
+    return true;
+  },
+  declineFile: (offer) => invoke("decline_file", { peerId: offer.from.id, hash: offer.hash }),
   // Tauri's native drop handler, which gives real paths (HTML5 drop events never fire).
   onFileDrop(h) {
     const pending = getCurrentWebview().onDragDropEvent((e) => {
@@ -202,7 +227,7 @@ function mockApi(): Api {
         input.oncancel = () => resolve([]);
         input.click();
       }),
-    async sendFile(peerId, file, transferId) {
+    async sendFile(peerId, file, transferId, caption) {
       const peer = peers.find((p) => p.id === peerId);
       const steps = 20;
       for (let i = 1; i <= steps; i++) {
@@ -210,7 +235,21 @@ function mockApi(): Api {
         if (peer?.name === "bob" && i === 8) throw new Error("connection lost during transfer");
         handlers?.fileProgress({ transferId, sent: Math.round((file.size * i) / steps), total: file.size });
       }
+      // The peer offers the file back, so the receiving side can be tried too.
+      if (peer) {
+        const offer = { from: peer, hash: transferId, name: file.name, size: file.size, caption, at: Date.now() };
+        setTimeout(() => handlers?.fileOffer(offer), 900);
+      }
     },
+    async acceptFile(offer, transferId) {
+      const steps = 20;
+      for (let i = 1; i <= steps; i++) {
+        await wait(100);
+        handlers?.fileProgress({ transferId, sent: Math.round((offer.size * i) / steps), total: offer.size });
+      }
+      return true;
+    },
+    async declineFile() {},
     onFileDrop(h) {
       // HTML5 events fire for every child element; count them to know when the drag really left.
       let depth = 0;
