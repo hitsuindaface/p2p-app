@@ -71,6 +71,10 @@ Request/response protocol: the sender sends one `Envelope`, the receiver replies
 
 Signature input: `"p2pmsg-envelope-v1" || CBOR(all fields except signature)`.
 
+### On the wire
+
+The CBOR-encoded `Envelope` is padded into a blob of exactly 4096 bytes (u16 length, envelope, zero padding), so every chat message has the same size on the wire and its length is hidden from anyone watching the connection. The envelope adds at most 300 bytes (`MAX_OVERHEAD`, worst case measured at 283), which leaves 3794 bytes of text (`networking::protocol::MAX_PAYLOAD`). The blob protocol is `/p2penis/chat/2`; the `Ack` is `{ msg_id: optional 16 bytes, status: Delivered | Rejected }`.
+
 Signing is extra to Noise: it gives proof of authorship that survives storage and export (verifiable abuse reports) and prepares for later relayed or offline delivery.
 
 ### Receiver checks, in order (T4, T5, T7)
@@ -110,7 +114,8 @@ File names are sanitized (no path separators, no `..`) before writing to disk.
 
 | Item | Limit |
 | --- | --- |
-| Envelope body | 64 KiB |
+| Envelope body | 64 KiB (chat text: 3794 bytes, see §6 "On the wire") |
+| Chat blob on the wire | exactly 4096 bytes |
 | Raw message before decoding | 72 KiB |
 | Display name / note | 64 / 256 bytes |
 | File chunk | 256 KiB |

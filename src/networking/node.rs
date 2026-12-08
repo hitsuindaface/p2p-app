@@ -3,6 +3,7 @@ use std::io;
 use libp2p::{Multiaddr, PeerId};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::crypto::identity::Identity as SigningKey;
 use crate::networking::identity::{Identity, display_name, valid_username};
 use crate::networking::{runner, swarm};
 
@@ -17,7 +18,7 @@ pub fn default_relays() -> Vec<Multiaddr> {
 }
 
 pub struct Config {
-    // TODO(crypto): signed envelopes on top of Noise.
+    // Must be Ed25519. The key authenticates connections (Noise) and signs every message.
     pub identity: Identity,
     pub tcp_port: u16,
     pub lan_discovery: bool,
@@ -72,13 +73,19 @@ impl Node {
                 "username longer than 32 bytes",
             ));
         }
-        let swarm = swarm::build(keypair, cfg.tcp_port, cfg.lan_discovery)?;
+        let key = SigningKey::from_keypair(keypair).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the identity key must be Ed25519",
+            )
+        })?;
+        let swarm = swarm::build(key.swarm_keypair(), cfg.tcp_port, cfg.lan_discovery)?;
         let me = Peer {
             id: *swarm.local_peer_id(),
             username: username.clone(),
             lan: true,
         };
-        let (commands, events) = runner::spawn(swarm, username, cfg.relays);
+        let (commands, events) = runner::spawn(swarm, key, username, cfg.relays);
         Ok((Node { me, commands }, events))
     }
 

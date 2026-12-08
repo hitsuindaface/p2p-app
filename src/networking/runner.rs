@@ -13,9 +13,14 @@ use libp2p::{Multiaddr, PeerId, Swarm, identify, mdns};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use crate::crypto::envelope::{Kind, Rejected};
+use crate::crypto::error::RejectReason;
+use crate::crypto::identity::Identity as SigningKey;
 use crate::networking::identity::valid_username;
 use crate::networking::node::{Command, Event, Peer};
-use crate::networking::protocol::{ChatRequest, ChatResponse, decode_blob, encode_blob};
+use crate::networking::protocol::{
+    AckStatus, ChatRequest, ChatResponse, open_message, seal_message,
+};
 use crate::networking::swarm::{Behaviour, BehaviourEvent, current_hour, provider_key};
 
 // A search ends after this even if DHT queries are still running.
@@ -24,6 +29,7 @@ const RELAY_RETRY: Duration = Duration::from_secs(30);
 
 pub(super) fn spawn(
     swarm: Swarm<Behaviour>,
+    key: SigningKey,
     username: Option<String>,
     relays: Vec<Multiaddr>,
 ) -> (
@@ -34,6 +40,9 @@ pub(super) fn spawn(
     let (commands, commands_rx) = mpsc::unbounded_channel();
     let runner = Runner {
         swarm,
+        me: key.peer_id(),
+        key,
+        seen: HashSet::new(),
         username,
         events,
         relays,
@@ -59,6 +68,12 @@ struct Search {
 // Owns the swarm and drives it; Node talks to it through commands.
 struct Runner {
     swarm: Swarm<Behaviour>,
+    // Signs outgoing envelopes; the same key the swarm authenticates with.
+    key: SigningKey,
+    me: PeerId,
+    // (sender, msg_id) pairs already accepted, for check 7. In memory only for now:
+    // lost on restart and never pruned until storage takes over (spec §11).
+    seen: HashSet<(PeerId, [u8; 16])>,
     username: Option<String>,
     events: mpsc::UnboundedSender<Event>,
     relays: Vec<Multiaddr>,
@@ -150,8 +165,8 @@ impl Runner {
                 self.found(lan);
             }
             Command::Send { to, data, reply } => {
-                // TODO(crypto): encrypt blob here.
-                let blob = match encode_blob(&data) {
+                // Noise encrypts the connection; the envelope adds proof of authorship.
+                let blob = match seal_message(&self.key, &to, &data) {
                     Ok(b) => b,
                     Err(e) => return drop(reply.send(Err(e))),
                 };
@@ -334,13 +349,31 @@ impl Runner {
                 request_response::Message::Request {
                     request, channel, ..
                 } => {
+                    // `peer` is the PeerId Noise authenticated for this connection.
+                    let (status, msg_id, payload) =
+                        match open_message(&request.blob, &peer, &self.me, &mut self.seen) {
+                            Ok(p) => (AckStatus::Delivered, Some(p.msg_id), Some(p)),
+                            // The sender retried after losing our Ack: confirm, don't show twice.
+                            Err(Rejected {
+                                reason: RejectReason::Replay,
+                                msg_id,
+                            }) => (AckStatus::Delivered, msg_id, None),
+                            Err(r) => {
+                                // Log the check that failed, never the content (T11).
+                                eprintln!(
+                                    "[node] message from {peer} rejected at check {}",
+                                    r.reason
+                                );
+                                (AckStatus::Rejected, r.msg_id, None)
+                            }
+                        };
                     let _ = self
                         .swarm
                         .behaviour_mut()
                         .chat
-                        .send_response(channel, ChatResponse);
-                    // TODO(crypto): decrypt blob here.
-                    let Ok(data) = decode_blob(&request.blob) else {
+                        .send_response(channel, ChatResponse { msg_id, status });
+                    // File offers and receipts are not handled yet.
+                    let Some(payload) = payload.filter(|p| p.kind == Kind::Text) else {
                         return;
                     };
                     let username = Some(request.username).filter(valid_username).flatten();
@@ -354,13 +387,22 @@ impl Runner {
                     };
                     let _ = self.events.send(Event::Message {
                         from,
-                        data: data.to_vec(),
+                        data: payload.body,
                     });
                 }
-                request_response::Message::Response { request_id, .. } => {
+                request_response::Message::Response {
+                    request_id,
+                    response,
+                } => {
                     self.dial_errors.remove(&peer);
                     if let Some((_, reply)) = self.sends.remove(&request_id) {
-                        let _ = reply.send(Ok(()));
+                        let result = match response.status {
+                            AckStatus::Delivered => Ok(()),
+                            AckStatus::Rejected => {
+                                Err(io::Error::other("the peer rejected the message"))
+                            }
+                        };
+                        let _ = reply.send(result);
                     }
                 }
             },
