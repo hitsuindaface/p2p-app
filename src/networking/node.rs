@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::future::Future;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ use libp2p::{Multiaddr, PeerId};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::crypto::file;
 use crate::crypto::identity::Identity as SigningKey;
 use crate::networking::identity::{Identity, display_name, valid_username};
 use crate::networking::protocol::{CHUNK_SIZE, FileRequest, FileResponse, MAX_CAPTION};
@@ -85,6 +87,7 @@ pub enum Event {
 
 pub(super) enum Command {
     Search,
+    SetContacts(HashSet<PeerId>),
     Send {
         to: PeerId,
         data: Vec<u8>,
@@ -157,6 +160,13 @@ impl Node {
         self.command(Command::Search)
     }
 
+    // Turns on the connection gate (spec §3, T6): from now on only these peers may send chat
+    // messages or files; anyone else is refused. Call it again whenever the contact list
+    // changes. Until it is first called the gate is open, so every peer is allowed.
+    pub fn set_contacts(&self, contacts: impl IntoIterator<Item = PeerId>) -> io::Result<()> {
+        self.command(Command::SetContacts(contacts.into_iter().collect()))
+    }
+
     pub async fn send(&self, to: PeerId, data: &[u8]) -> io::Result<()> {
         let (reply, rx) = oneshot::channel();
         self.command(Command::Send {
@@ -189,24 +199,7 @@ impl Node {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file"))?;
         let (hash, size, chunks) = tokio::task::spawn_blocking({
             let path = path.clone();
-            move || -> io::Result<_> {
-                let mut file = std::fs::File::open(&path)?;
-                let (mut size, mut chunks, mut buf) = (0, Vec::<[u8; 32]>::new(), Vec::new());
-                loop {
-                    buf.clear();
-                    let n = (&mut file).take(CHUNK_SIZE as u64).read_to_end(&mut buf)?;
-                    chunks.push(*blake3::hash(&buf).as_bytes());
-                    size += n as u64;
-                    if n < CHUNK_SIZE {
-                        break;
-                    }
-                }
-                Ok((
-                    *blake3::hash(chunks.as_flattened()).as_bytes(),
-                    size,
-                    chunks,
-                ))
-            }
+            move || file::hash_file(std::fs::File::open(&path)?)
         })
         .await
         .map_err(io::Error::other)??;
@@ -286,22 +279,16 @@ impl Node {
         mut file: tokio::fs::File,
         mut progress: impl FnMut(u64, u64),
     ) -> io::Result<()> {
-        let count = size / CHUNK_SIZE as u64 + 1;
         // Time of the last progress; Mutex rather than Cell so the future stays Send.
         let last = Mutex::new(Instant::now());
         let stalled = || last.lock().map_or(true, |t| t.elapsed() > GIVE_UP);
         let list = self
             .ask_until(from, FileRequest::Chunks { hash }, &stalled, |r| match r {
-                FileResponse::Chunks(list)
-                    if list.len() as u64 == count * 32
-                        && *blake3::hash(&list).as_bytes() == hash =>
-                {
-                    Some(list)
-                }
+                FileResponse::Chunks(list) => file::check_chunk_list(&list, size, &hash),
                 _ => None,
             })
             .await?;
-        let (chunks, _) = list.as_chunks::<32>();
+        let chunks = list;
 
         // Sliding window: up to WINDOW chunks in flight, a new one asked as each arrives.
         let mut in_flight = FuturesUnordered::new();
@@ -310,13 +297,13 @@ impl Node {
             while in_flight.len() < WINDOW && next < chunks.len() {
                 let (index, expected) = (next as u64, chunks[next]);
                 let offset = index * CHUNK_SIZE as u64;
-                let len = (size - offset).min(CHUNK_SIZE as u64) as usize;
                 let request = FileRequest::Chunk { hash, index };
                 in_flight.push(async move {
                     let data = self
                         .ask_until(from, request, &stalled, |r| match r {
+                            // T8: only the exact chunk the verified list promised is written.
                             FileResponse::Chunk(d)
-                                if d.len() == len && blake3::hash(&d).as_bytes() == &expected =>
+                                if file::check_chunk(&d, size, index, &expected) =>
                             {
                                 Some(d)
                             }

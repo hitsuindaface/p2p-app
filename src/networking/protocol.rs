@@ -20,9 +20,9 @@ pub const MAX_BLOB_CONTENT: usize = BLOB_SIZE - 2;
 /// Longest message text: what is left of a blob after the signed envelope around it.
 pub const MAX_PAYLOAD: usize = MAX_BLOB_CONTENT - MAX_OVERHEAD;
 
-pub const FILE_PROTOCOL: StreamProtocol = StreamProtocol::new("/p2penis/file/1");
-// Small enough that a relay with default limits (128 KiB per circuit) still carries a chunk.
-pub const CHUNK_SIZE: usize = 64 * 1024;
+// Version 2: offers are signed envelopes (spec §7).
+pub const FILE_PROTOCOL: StreamProtocol = StreamProtocol::new("/p2penis/file/2");
+pub use crate::crypto::file::CHUNK_SIZE;
 pub const MAX_FILE_NAME: usize = 255;
 pub const MAX_CAPTION: usize = MAX_PAYLOAD;
 
@@ -74,18 +74,17 @@ pub fn open_message(
     envelope::open(wire, remote, me, seen)
 }
 
-// A file is split into CHUNK_SIZE chunks (always size / CHUNK_SIZE + 1, the last one possibly
-// empty) and known by the blake3 hash of its chunk hashes. The receiver accepts an offer by
-// fetching the chunk hashes, then the chunks, checking each; the sender serves only files it
-// offered to that peer.
+// A file is split into CHUNK_SIZE chunks and known by the hash of its chunk hashes
+// (crypto::file). The receiver accepts an offer by fetching the chunk hashes, then the chunks,
+// checking each; the sender serves only files it offered to that peer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FileRequest {
     Offer {
+        // Unsigned display hint only, as in ChatRequest.
         username: Option<String>,
-        hash: [u8; 32],
-        name: String,
-        size: u64,
-        caption: String,
+        // A signed `Kind::FileOffer` envelope whose body is a CBOR `FileOffer`.
+        #[serde(with = "serde_bytes")]
+        envelope: Vec<u8>,
     },
     Chunks {
         hash: [u8; 32],
@@ -110,6 +109,62 @@ pub enum FileResponse {
     // The chunk hashes, 32 bytes each, back to back.
     Chunks(#[serde(with = "serde_bytes")] Vec<u8>),
     Refused,
+}
+
+/// What an offer says. Signed by the sender, so the hash, name and size the receiver is
+/// shown provably come from the peer on the connection (spec §7).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileOffer {
+    pub hash: [u8; 32],
+    // From the peer: only a suggestion, see `safe_file_name` before using it as a path.
+    pub name: String,
+    pub size: u64,
+    pub caption: String,
+}
+
+impl FileOffer {
+    fn within_limits(&self) -> bool {
+        self.name.len() <= MAX_FILE_NAME && self.caption.len() <= MAX_CAPTION
+    }
+}
+
+/// Signs an offer for `to`. Returns the envelope to put in `FileRequest::Offer`.
+pub fn seal_offer(me: &Identity, to: &PeerId, offer: &FileOffer) -> io::Result<Vec<u8>> {
+    if !offer.within_limits() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file name or caption too long",
+        ));
+    }
+    let mut body = Vec::new();
+    ciborium::into_writer(offer, &mut body).map_err(io::Error::other)?;
+    envelope::seal(me, to, Kind::FileOffer, body).map_err(io::Error::other)
+}
+
+/// Runs the seven receive checks on an offer envelope, then reads the offer inside.
+/// Shares `seen` with chat, so an offer cannot be replayed either.
+pub fn open_offer(
+    wire: &[u8],
+    remote: &PeerId,
+    me: &PeerId,
+    seen: &mut HashSet<(PeerId, [u8; 16])>,
+) -> Result<FileOffer, Rejected> {
+    let payload = envelope::open(wire, remote, me, seen)?;
+    let malformed = Rejected {
+        reason: RejectReason::Malformed,
+        msg_id: Some(payload.msg_id),
+    };
+    if payload.kind != Kind::FileOffer {
+        return Err(malformed);
+    }
+    let offer: FileOffer = ciborium::from_reader(payload.body.as_slice()).map_err(|_| malformed)?;
+    if !offer.within_limits() {
+        return Err(Rejected {
+            reason: RejectReason::TooLarge,
+            ..malformed
+        });
+    }
+    Ok(offer)
 }
 
 // Blob layout: u16 payload length, payload, zero padding up to BLOB_SIZE.
@@ -227,6 +282,83 @@ mod tests {
         let again = open_message(&blob, &alice.peer_id(), &bob.peer_id(), &mut seen).unwrap_err();
         assert_eq!(again.reason, RejectReason::Replay);
         assert_eq!(again.msg_id, Some(first.msg_id));
+    }
+
+    fn offer() -> FileOffer {
+        FileOffer {
+            hash: [7; 32],
+            name: "report.pdf".into(),
+            size: 123_456,
+            caption: "the draft".into(),
+        }
+    }
+
+    #[test]
+    fn signed_offer_roundtrip() {
+        let (alice, bob) = pair();
+        let wire = seal_offer(&alice, &bob.peer_id(), &offer()).unwrap();
+        let got = open_offer(&wire, &alice.peer_id(), &bob.peer_id(), &mut HashSet::new());
+        assert_eq!(got.unwrap(), offer());
+    }
+
+    #[test]
+    fn offer_from_another_peer_or_for_someone_else_is_rejected() {
+        let (alice, bob) = pair();
+        let carol = Identity::generate();
+        let wire = seal_offer(&alice, &bob.peer_id(), &offer()).unwrap();
+        let forwarded = open_offer(&wire, &carol.peer_id(), &bob.peer_id(), &mut HashSet::new());
+        assert_eq!(forwarded.unwrap_err().reason, RejectReason::WrongSender);
+        let misdirected = open_offer(
+            &wire,
+            &alice.peer_id(),
+            &carol.peer_id(),
+            &mut HashSet::new(),
+        );
+        assert_eq!(
+            misdirected.unwrap_err().reason,
+            RejectReason::WrongRecipient
+        );
+    }
+
+    #[test]
+    fn tampered_offer_is_rejected() {
+        // T4/T8: a changed name, size or hash breaks the signature.
+        let (alice, bob) = pair();
+        let mut wire = seal_offer(&alice, &bob.peer_id(), &offer()).unwrap();
+        let at = wire.windows(10).position(|w| w == b"report.pdf").unwrap();
+        wire[at + 7] = b'e'; // "report.exe"
+        let r = open_offer(&wire, &alice.peer_id(), &bob.peer_id(), &mut HashSet::new());
+        assert_eq!(r.unwrap_err().reason, RejectReason::BadSignature);
+    }
+
+    #[test]
+    fn replayed_offer_is_rejected() {
+        let (alice, bob) = pair();
+        let mut seen = HashSet::new();
+        let wire = seal_offer(&alice, &bob.peer_id(), &offer()).unwrap();
+        assert!(open_offer(&wire, &alice.peer_id(), &bob.peer_id(), &mut seen).is_ok());
+        let again = open_offer(&wire, &alice.peer_id(), &bob.peer_id(), &mut seen);
+        assert_eq!(again.unwrap_err().reason, RejectReason::Replay);
+    }
+
+    #[test]
+    fn chat_message_is_not_an_offer_and_limits_hold() {
+        let (alice, bob) = pair();
+        let text = envelope::seal(&alice, &bob.peer_id(), Kind::Text, b"hi".to_vec()).unwrap();
+        let r = open_offer(&text, &alice.peer_id(), &bob.peer_id(), &mut HashSet::new());
+        assert_eq!(r.unwrap_err().reason, RejectReason::Malformed);
+
+        let long_name = FileOffer {
+            name: "x".repeat(MAX_FILE_NAME + 1),
+            ..offer()
+        };
+        assert!(seal_offer(&alice, &bob.peer_id(), &long_name).is_err());
+        // A peer that skips its own check is still refused by the receiver.
+        let mut body = Vec::new();
+        ciborium::into_writer(&long_name, &mut body).unwrap();
+        let wire = envelope::seal(&alice, &bob.peer_id(), Kind::FileOffer, body).unwrap();
+        let r = open_offer(&wire, &alice.peer_id(), &bob.peer_id(), &mut HashSet::new());
+        assert_eq!(r.unwrap_err().reason, RejectReason::TooLarge);
     }
 
     #[test]

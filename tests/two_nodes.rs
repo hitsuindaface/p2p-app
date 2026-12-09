@@ -138,3 +138,36 @@ async fn file_offer_then_accept() {
     assert!(b.accept_file(a_id, hash, &dest, |_, _| {}).await.is_err());
     assert!(!dest.exists());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a LAN-only mode in networking::Config (no DHT bootstrap, no relays)"]
+async fn t6_gate_refuses_peers_that_are_not_contacts() {
+    let (a, mut a_events) = common::start_node();
+    let (b, mut b_events) = common::start_node();
+    let (a_id, b_id) = (a.me().id, b.me().id);
+    let found = common::find_lan_peer(&a, &mut a_events, b_id, FIND_LIMIT).await;
+    assert!(found.is_some(), "A did not find B on the LAN");
+
+    // B turns the gate on with an empty contact list: A is a stranger.
+    b.set_contacts([]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("in.bin");
+    std::fs::write(&src, b"secret").unwrap();
+    assert!(
+        a.send(b_id, b"hello").await.is_err(),
+        "B accepted chat from a stranger"
+    );
+    assert!(
+        a.offer_file(b_id, &src, "").await.is_err(),
+        "B accepted a file offer from a stranger"
+    );
+
+    // Once A is a contact, both go through.
+    b.set_contacts([a_id]).unwrap();
+    a.send(b_id, b"hello")
+        .await
+        .expect("chat from a contact failed");
+    let data = common::wait_for_message(&mut b_events, a_id, MESSAGE_LIMIT).await;
+    assert_eq!(data.as_deref(), Some(&b"hello"[..]));
+    assert!(a.offer_file(b_id, &src, "").await.is_ok());
+}

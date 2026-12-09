@@ -35,6 +35,8 @@ After the Noise hanshake, the receiving node looks up the remote PeerId:
 | Unknown | contact only |
 | Blocked | none; connection closed |
 
+Implemented as `Node::set_contacts`: once the app passes its contact list, chat and file requests from anyone else are refused (`Ack Rejected` / `Refused`). Until it is first called the gate is open. The contact protocol and a separate blocked list are not implemented yet, so an unknown peer currently gets nothing rather than "contact only".
+
 If an unknown peer's contact request uses the display name of an existing contact, the client shows a warning ("this may be someone pretending to be Alice").
 
 ## 4. Contact requests: `/p2pmsg/contact/1.0.0`
@@ -91,16 +93,20 @@ Failure at any step: drop the message, log the step number (never the content), 
 
 Exception: a duplicate `msg_id` (check 7) means the sender retried after a lost Ack. Reply `Ack { msg_id, status: Delivered }` and do not store the message again. This is safe because check 7 runs after the signature check, so the `msg_id` is authenticated.
 
-## 7. File transfer: `/p2pmsg/file/1.0.0` (T8)
+## 7. File transfer: `/p2penis/file/2` (T8)
 
-1. The sender sends a `FileOffer` envelope over a chat protocol:
-    `{ file_id: 16 bytes, name, size, chunksize 262144, file_hash: BLAKE3(file) }`.
-2. The receiver accepts or declines in the UI. On accept, it requests chunks over the file protocol: `ChunkRequest { file_id, index }` -> `ChunkResponse { file_id, index, data, hash }`, with up to 8 requests in a flight.
-3. The receiver checks `BLAKE3(data) == hash` for each chunk, writes it to a temporary file and records the index as complete.
-4. When all chunks are present, the receiver checks `BLAKE3(file) == file_hash`; only then is the file moved to its destination.
-5. Resume: after a disconnect, the receiver requests only the missing indices.
+Code: `crypto::file` (hashing and checks), `networking::protocol` (offer envelope), `networking::node` (download).
 
-File names are sanitized (no path separators, no `..`) before writing to disk.
+**File id.** A file is split into 64 KiB chunks, always `size / 65536 + 1` of them (the last may be empty). Its id is `BLAKE3(h_0 || h_1 || … || h_n)` with `h_i = BLAKE3(chunk_i)`. The id pins the content and order of every chunk, so the receiver can check each chunk on arrival without trusting anything the sender says later.
+
+1. **Offer.** The sender sends `FileRequest::Offer { username, envelope }`. The envelope is a signed `Kind::FileOffer` envelope (§6) whose body is CBOR `{ hash: file id, name, size, caption }`. The receiver runs all seven receive checks (sharing the replay set with chat), then checks name ≤ 255 bytes and caption ≤ the chat text limit. Failure: `Refused`, and the failed check number is logged.
+2. **Accept or decline** in the UI. On accept, the receiver asks for the chunk list: `Chunks { hash }` → 32 bytes per chunk. It must have exactly `chunk_count(size)` entries and hash to the offered id, otherwise it is asked again until the transfer gives up.
+3. **Chunks.** `Chunk { hash, index }` → data, up to 8 in flight. A chunk is written only if its length is exactly what `size` gives for that index and its BLAKE3 hash equals entry `index` of the verified list (`file::check_chunk`). Anything else is discarded and asked for again.
+4. **Finish.** Chunks are written to `<dest>.part`; it is renamed to the destination only once every chunk passed step 3, and deleted on failure. The receiver then sends `Done { hash }`.
+5. **Sender side.** A file is only served to the peer it was offered to, and a chunk whose content changed on disk since the offer is never sent.
+6. **Retries.** Each request is retried until 180 s pass with no progress. There is no resume after the app restarts.
+
+File names come from the peer and are only a suggestion: `safe_file_name` keeps the last path part, removes control and text-direction characters, and avoids names Windows rejects or that hide the file.
 
 ## 8. Local storage keys (T9, T10, T12)
 
@@ -118,7 +124,7 @@ File names are sanitized (no path separators, no `..`) before writing to disk.
 | Chat blob on the wire | exactly 4096 bytes |
 | Raw message before decoding | 72 KiB |
 | Display name / note | 64 / 256 bytes |
-| File chunk | 256 KiB |
+| File chunk | 64 KiB |
 | Chunk requests in flight | 8 |
 | Pending contact requests per peer | 1 |
 
@@ -131,4 +137,4 @@ Protocol IDs carry a version (`/1.0.0`). A breaking change gets a new ID; both v
 - Should `Receipt` messages be signed envelopes or plain acks?
 - Do we need clock-skew limits on `timestamp`, or is display-only enough?
 - The replay set (check 7) is kept in memory, so it is lost on restart and grows without bound. Proposal: a `UNIQUE (sender, msg_id)` constraint on the messages table, with the in-memory set as a cache.
-- Chunk hashes in v0.1 come from the sender at transfer time; should the offer include a full hash list (or use BLAKE3 verfied streaming via `bao`) instead?
+- ~~Chunk hashes come from the sender at transfer time~~ Resolved: the file id is the hash of the full chunk list, which is fetched and checked before any chunk (§7).
