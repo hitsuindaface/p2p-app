@@ -1,10 +1,12 @@
+use std::collections::HashSet;
 use std::io;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
-use libp2p::{Multiaddr, identify, noise, ping, relay, tcp, yamux};
+use libp2p::{Multiaddr, PeerId, identify, noise, ping, relay, tcp, yamux};
 
 use behaviour::{Behaviour, BehaviourEvent};
 
@@ -56,6 +58,20 @@ async fn main() -> io::Result<()> {
             })?,
     };
 
+    let ours: Arc<Mutex<HashSet<PeerId>>> = Arc::default();
+    let is_ours = |ours: &Arc<Mutex<HashSet<PeerId>>>| {
+        let ours = ours.clone();
+        Box::new(move |peer, _: &Multiaddr, _| ours.lock().unwrap().contains(&peer))
+    };
+    let mut config = relay::Config {
+        // The defaults (128 KiB, 2 min per circuit) only fit chat; files need more.
+        max_circuit_bytes: 256 * 1024 * 1024,
+        max_circuit_duration: Duration::from_secs(30 * 60),
+        ..Default::default()
+    };
+    config.reservation_rate_limiters.push(is_ours(&ours));
+    config.circuit_src_rate_limiters.push(is_ours(&ours));
+
     // A fresh key each start is fine: clients learn the relay's PeerId when they connect.
     let mut swarm = libp2p::SwarmBuilder::with_new_identity()
         .with_tokio()
@@ -66,15 +82,7 @@ async fn main() -> io::Result<()> {
         )
         .map_err(io::Error::other)?
         .with_behaviour(|key| Behaviour {
-            relay: relay::Behaviour::new(
-                key.public().to_peer_id(),
-                // The defaults (128 KiB, 2 min per circuit) only fit chat; files need more.
-                relay::Config {
-                    max_circuit_bytes: 256 * 1024 * 1024,
-                    max_circuit_duration: Duration::from_secs(30 * 60),
-                    ..Default::default()
-                },
-            ),
+            relay: relay::Behaviour::new(key.public().to_peer_id(), config),
             identify: identify::Behaviour::new(identify::Config::new(
                 "/p2penis-relay/1".into(),
                 key.public(),
@@ -99,8 +107,19 @@ async fn main() -> io::Result<()> {
     loop {
         tokio::select! {
             ev = swarm.select_next_some() => {
-                if let SwarmEvent::Behaviour(BehaviourEvent::Relay(e)) = ev {
-                    println!("{e:?}");
+                match ev {
+                    SwarmEvent::Behaviour(BehaviourEvent::Relay(e)) => println!("{e:?}"),
+                    SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received {
+                        peer_id,
+                        info,
+                        ..
+                    })) if info.protocol_version == "/p2penis/1" => {
+                        ours.lock().unwrap().insert(peer_id);
+                    }
+                    SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
+                        ours.lock().unwrap().remove(&peer_id);
+                    }
+                    _ => {}
                 }
             }
             _ = &mut stop => return Ok(()),
