@@ -20,6 +20,12 @@ pub const MAX_BLOB_CONTENT: usize = BLOB_SIZE - 2;
 /// Longest message text: what is left of a blob after the signed envelope around it.
 pub const MAX_PAYLOAD: usize = MAX_BLOB_CONTENT - MAX_OVERHEAD;
 
+pub const FILE_PROTOCOL: StreamProtocol = StreamProtocol::new("/p2penis/file/1");
+// Small enough that a relay with default limits (128 KiB per circuit) still carries a chunk.
+pub const CHUNK_SIZE: usize = 64 * 1024;
+pub const MAX_FILE_NAME: usize = 255;
+pub const MAX_CAPTION: usize = MAX_PAYLOAD;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatRequest {
     // Unsigned display hint only; the sender's identity is the envelope's key.
@@ -66,6 +72,44 @@ pub fn open_message(
     }
     let wire = decode_blob(blob).map_err(|_| Rejected::from(RejectReason::Malformed))?;
     envelope::open(wire, remote, me, seen)
+}
+
+// A file is split into CHUNK_SIZE chunks (always size / CHUNK_SIZE + 1, the last one possibly
+// empty) and known by the blake3 hash of its chunk hashes. The receiver accepts an offer by
+// fetching the chunk hashes, then the chunks, checking each; the sender serves only files it
+// offered to that peer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FileRequest {
+    Offer {
+        username: Option<String>,
+        hash: [u8; 32],
+        name: String,
+        size: u64,
+        caption: String,
+    },
+    Chunks {
+        hash: [u8; 32],
+    },
+    Chunk {
+        hash: [u8; 32],
+        index: u64,
+    },
+    Decline {
+        hash: [u8; 32],
+    },
+    // The receiver has the whole file and checked it.
+    Done {
+        hash: [u8; 32],
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FileResponse {
+    Ok,
+    Chunk(#[serde(with = "serde_bytes")] Vec<u8>),
+    // The chunk hashes, 32 bytes each, back to back.
+    Chunks(#[serde(with = "serde_bytes")] Vec<u8>),
+    Refused,
 }
 
 // Blob layout: u16 payload length, payload, zero padding up to BLOB_SIZE.

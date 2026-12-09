@@ -59,3 +59,82 @@ async fn c1_two_nodes_find_each_other_and_chat() {
         acked.as_millis()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a LAN-only mode in networking::Config (no DHT bootstrap, no relays)"]
+async fn file_offer_then_accept() {
+    use p2p_app::Event;
+
+    let (a, mut a_events) = common::start_node();
+    let (b, mut b_events) = common::start_node();
+    let (a_id, b_id) = (a.me().id, b.me().id);
+    let found = common::find_lan_peer(&a, &mut a_events, b_id, FIND_LIMIT).await;
+    assert!(found.is_some(), "A did not find B on the LAN");
+
+    let dir = tempfile::tempdir().unwrap();
+    // More chunks than fit in the window plus a partial one, and an empty file.
+    let data: Vec<u8> = (0..1_000_000u32).map(|i| i as u8).collect();
+    for (name, bytes) in [("in.bin", &data[..]), ("empty.bin", &[][..])] {
+        let src = dir.path().join(name);
+        std::fs::write(&src, bytes).unwrap();
+        let (hash, done) = a.offer_file(b_id, &src, "hi").await.expect("offer failed");
+        let offer = common::wait_for(&mut b_events, MESSAGE_LIMIT, |e| match e {
+            Event::FileOffer {
+                from,
+                hash,
+                name,
+                size,
+                caption,
+            } if from.id == a_id => Some((*hash, name.clone(), *size, caption.clone())),
+            _ => None,
+        })
+        .await
+        .expect("B got no offer");
+        assert_eq!(offer, (hash, name.into(), bytes.len() as u64, "hi".into()));
+
+        let dest = dir.path().join(format!("out-{name}"));
+        let mut received = 0;
+        b.accept_file(a_id, hash, &dest, |n, _| received = n)
+            .await
+            .expect("download failed");
+        assert_eq!(received, bytes.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+        done.await.expect("sender did not see the download finish");
+        let sent = common::wait_for(&mut a_events, MESSAGE_LIMIT, |e| match e {
+            Event::FileProgress {
+                to, sent, total, ..
+            } if *to == b_id && sent == total => Some(*sent),
+            _ => None,
+        })
+        .await;
+        assert_eq!(sent, Some(bytes.len() as u64));
+    }
+
+    // Only the peer the file was offered to may fetch it.
+    let src = dir.path().join("in.bin");
+    let (hash, done) = a.offer_file(b_id, &src, "").await.unwrap();
+    let other = dir.path().join("other.bin");
+    assert!(a.accept_file(b_id, hash, &other, |_, _| {}).await.is_err());
+    assert!(!other.exists());
+
+    // Declining ends the sender's wait with an error.
+    common::wait_for(&mut b_events, MESSAGE_LIMIT, |e| {
+        matches!(e, Event::FileOffer { .. }).then_some(())
+    })
+    .await
+    .expect("B got no offer");
+    b.decline_file(a_id, hash).await.unwrap();
+    assert!(done.await.is_err());
+
+    // A file changed after it was offered is not sent.
+    let (hash, _done) = a.offer_file(b_id, &src, "").await.unwrap();
+    common::wait_for(&mut b_events, MESSAGE_LIMIT, |e| {
+        matches!(e, Event::FileOffer { .. }).then_some(())
+    })
+    .await
+    .expect("B got no offer");
+    std::fs::write(&src, b"something private").unwrap();
+    let dest = dir.path().join("changed.bin");
+    assert!(b.accept_file(a_id, hash, &dest, |_, _| {}).await.is_err());
+    assert!(!dest.exists());
+}

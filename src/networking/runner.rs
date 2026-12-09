@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -9,7 +10,7 @@ use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId};
 use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::{ConnectionId, SwarmEvent};
-use libp2p::{Multiaddr, PeerId, Swarm, identify, mdns};
+use libp2p::{Multiaddr, PeerId, Swarm, identify, mdns, ping};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -19,13 +20,17 @@ use crate::crypto::identity::Identity as SigningKey;
 use crate::networking::identity::valid_username;
 use crate::networking::node::{Command, Event, Peer};
 use crate::networking::protocol::{
-    AckStatus, ChatRequest, ChatResponse, open_message, seal_message,
+    AckStatus, CHUNK_SIZE, ChatRequest, ChatResponse, FileRequest, FileResponse, MAX_CAPTION,
+    MAX_FILE_NAME, open_message, seal_message,
 };
 use crate::networking::swarm::{Behaviour, BehaviourEvent, current_hour, provider_key};
 
 // A search ends after this even if DHT queries are still running.
 const SEARCH_WAIT: Duration = Duration::from_secs(10);
 const RELAY_RETRY: Duration = Duration::from_secs(30);
+// A started transfer fails on the sending side if the receiver asks for nothing for this long;
+// as long as the receiver's own give-up time, which outlasts the relay's circuit rate limit.
+const TRANSFER_STALL: Duration = Duration::from_secs(180);
 
 pub(super) fn spawn(
     swarm: Swarm<Behaviour>,
@@ -53,10 +58,27 @@ pub(super) fn spawn(
         hour: current_hour(),
         search: None,
         sends: HashMap::new(),
+        file_sends: HashMap::new(),
+        offers: HashMap::new(),
+        incoming: HashMap::new(),
+        conns: HashMap::new(),
         dial_errors: HashMap::new(),
     };
     tokio::spawn(runner.run(commands_rx));
     (commands, events_rx)
+}
+
+struct Offer {
+    path: PathBuf,
+    size: u64,
+    chunks: Vec<[u8; 32]>,
+    // Chunks the receiver has fetched at least once, and their bytes.
+    served: HashSet<u64>,
+    sent: u64,
+    // When the receiver last fetched something; None until they accept.
+    last_fetch: Option<Instant>,
+    // Resolved once the receiver reports the whole file arrived, or declined.
+    done: Option<oneshot::Sender<io::Result<()>>>,
 }
 
 struct Search {
@@ -84,6 +106,13 @@ struct Runner {
     hour: u64,
     search: Option<Search>,
     sends: HashMap<OutboundRequestId, (PeerId, oneshot::Sender<io::Result<()>>)>,
+    file_sends: HashMap<OutboundRequestId, (PeerId, oneshot::Sender<io::Result<FileResponse>>)>,
+    // Files offered, by receiver and hash; only that receiver may fetch them.
+    offers: HashMap<(PeerId, [u8; 32]), Offer>,
+    // Sizes of files peers offered us, by sender and hash.
+    incoming: HashMap<(PeerId, [u8; 32]), u64>,
+    // Open connections per peer, with whether each goes through a relay.
+    conns: HashMap<PeerId, Vec<(ConnectionId, bool)>>,
     // Last reason a dial to a peer failed; request_response only reports "failed to dial".
     dial_errors: HashMap<PeerId, String>,
 }
@@ -98,6 +127,7 @@ impl Runner {
                 _ = search_tick.tick() => {
                     self.end_search_if_done();
                     self.rotate_key();
+                    self.fail_stalled();
                 }
                 cmd = commands.recv() => match cmd {
                     Some(cmd) => self.command(cmd),
@@ -170,14 +200,7 @@ impl Runner {
                     Ok(b) => b,
                     Err(e) => return drop(reply.send(Err(e))),
                 };
-                // Peers behind NAT are reachable through any relay we share; DCUtR then upgrades to direct.
-                for (relay, addr) in &self.relays_up {
-                    let circuit = addr
-                        .clone()
-                        .with(Protocol::P2p(*relay))
-                        .with(Protocol::P2pCircuit);
-                    self.swarm.add_peer_address(to, circuit);
-                }
+                self.add_relay_addresses(to);
                 let request = ChatRequest {
                     username: self.username.clone(),
                     blob,
@@ -185,6 +208,86 @@ impl Runner {
                 let id = self.swarm.behaviour_mut().chat.send_request(&to, request);
                 self.sends.insert(id, (to, reply));
             }
+            Command::OfferFile {
+                to,
+                path,
+                hash,
+                name,
+                size,
+                chunks,
+                caption,
+                reply,
+                done,
+            } => {
+                let offer = Offer {
+                    path,
+                    size,
+                    chunks,
+                    served: HashSet::new(),
+                    sent: 0,
+                    last_fetch: None,
+                    done: Some(done),
+                };
+                self.offers.insert((to, hash), offer);
+                self.add_relay_addresses(to);
+                let request = FileRequest::Offer {
+                    username: self.username.clone(),
+                    hash,
+                    name,
+                    size,
+                    caption,
+                };
+                let id = self.swarm.behaviour_mut().file.send_request(&to, request);
+                self.file_sends.insert(id, (to, reply));
+            }
+            Command::Accept { peer, hash, size } => {
+                let _ = size.send(self.incoming.get(&(peer, hash)).copied());
+            }
+            Command::File {
+                peer,
+                request,
+                reply,
+            } => {
+                if let FileRequest::Decline { hash } = &request {
+                    self.incoming.remove(&(peer, *hash));
+                }
+                self.add_relay_addresses(peer);
+                let id = self.swarm.behaviour_mut().file.send_request(&peer, request);
+                self.file_sends.insert(id, (peer, reply));
+            }
+        }
+    }
+
+    // Requests are spread over all connections to a peer, so once one got through a direct
+    // connection, drop the relayed ones. Only then: a hole-punched connection can come up and
+    // still carry nothing.
+    fn direct_works<Req, Res>(&mut self, event: &request_response::Event<Req, Res>) {
+        let request_response::Event::Message {
+            peer,
+            connection_id,
+            ..
+        } = event
+        else {
+            return;
+        };
+        let Some(conns) = self.conns.get(peer) else {
+            return;
+        };
+        if conns.contains(&(*connection_id, false)) {
+            for (id, _) in conns.iter().filter(|(_, relayed)| *relayed) {
+                self.swarm.close_connection(*id);
+            }
+        }
+    }
+
+    // Peers behind NAT are reachable through any relay we share; DCUtR then upgrades to direct.
+    fn add_relay_addresses(&mut self, peer: PeerId) {
+        for (relay, addr) in &self.relays_up {
+            let circuit = addr
+                .clone()
+                .with(Protocol::P2p(*relay))
+                .with(Protocol::P2pCircuit);
+            self.swarm.add_peer_address(peer, circuit);
         }
     }
 
@@ -193,8 +296,14 @@ impl Runner {
             SwarmEvent::ConnectionEstablished {
                 peer_id,
                 connection_id,
+                endpoint,
                 ..
             } => {
+                let relayed = endpoint.is_relayed();
+                self.conns
+                    .entry(peer_id)
+                    .or_default()
+                    .push((connection_id, relayed));
                 if let Some(addr) = self.relay_dials.remove(&connection_id) {
                     let circuit = addr
                         .clone()
@@ -226,7 +335,8 @@ impl Runner {
                     eprintln!("[node] relay {addr} unreachable: {error}");
                 } else if let Some(peer) = peer_id
                     // Only peers we are sending to; DHT lookups dial many peers that fail.
-                    && self.sends.values().any(|(to, _)| *to == peer)
+                    && (self.sends.values().any(|(to, _)| *to == peer)
+                        || self.file_sends.values().any(|(to, _)| *to == peer))
                 {
                     self.dial_errors
                         .insert(peer, dial_reason(&error.to_string()));
@@ -254,10 +364,17 @@ impl Runner {
             }
             SwarmEvent::ConnectionClosed {
                 peer_id,
-                num_established: 0,
+                connection_id,
+                num_established,
                 ..
             } => {
-                self.relays_up.remove(&peer_id);
+                if let Some(c) = self.conns.get_mut(&peer_id) {
+                    c.retain(|(id, _)| *id != connection_id);
+                }
+                if num_established == 0 {
+                    self.conns.remove(&peer_id);
+                    self.relays_up.remove(&peer_id);
+                }
             }
             SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(found))) => {
                 for (peer, addr) in found {
@@ -309,7 +426,21 @@ impl Runner {
                 }
                 self.end_search_if_done();
             }
-            SwarmEvent::Behaviour(BehaviourEvent::Chat(event)) => self.chat_event(event),
+            SwarmEvent::Behaviour(BehaviourEvent::Ping(ping::Event {
+                connection,
+                result: Err(e),
+                ..
+            })) if !matches!(e, ping::Failure::Unsupported) => {
+                self.swarm.close_connection(connection);
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Chat(event)) => {
+                self.direct_works(&event);
+                self.chat_event(event)
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::File(event)) => {
+                self.direct_works(&event);
+                self.file_event(event)
+            }
             _ => {}
         }
     }
@@ -423,6 +554,173 @@ impl Runner {
             _ => {}
         }
     }
+
+    fn serve_chunk(&mut self, peer: PeerId, hash: [u8; 32], index: u64) -> FileResponse {
+        let Some(offer) = self.offers.get_mut(&(peer, hash)) else {
+            return FileResponse::Refused;
+        };
+        let Some(data) = offer.chunks.get(index as usize).and_then(|p| {
+            read_chunk(&offer.path, index)
+                .ok()
+                .filter(|d| blake3::hash(d).as_bytes() == p)
+        }) else {
+            return FileResponse::Refused;
+        };
+        offer.last_fetch = Some(Instant::now());
+        if offer.served.insert(index) {
+            offer.sent += data.len() as u64;
+            let _ = self.events.send(Event::FileProgress {
+                to: peer,
+                hash,
+                sent: offer.sent,
+                total: offer.size,
+            });
+        }
+        FileResponse::Chunk(data)
+    }
+
+    fn fail_stalled(&mut self) {
+        for offer in self.offers.values_mut() {
+            if offer
+                .last_fetch
+                .is_some_and(|t| t.elapsed() > TRANSFER_STALL)
+                && let Some(done) = offer.done.take()
+            {
+                let _ = done.send(Err(io::Error::other("transfer stalled, peer unreachable")));
+            }
+        }
+    }
+
+    fn file_event(&mut self, event: request_response::Event<FileRequest, FileResponse>) {
+        match event {
+            request_response::Event::Message { peer, message, .. } => match message {
+                request_response::Message::Request {
+                    request, channel, ..
+                } => {
+                    let response = match request {
+                        FileRequest::Offer {
+                            username,
+                            hash,
+                            name,
+                            size,
+                            caption,
+                        } => {
+                            if name.len() > MAX_FILE_NAME || caption.len() > MAX_CAPTION {
+                                FileResponse::Refused
+                            } else {
+                                let name = safe_file_name(&name);
+                                self.incoming.insert((peer, hash), size);
+                                let username = Some(username).filter(valid_username).flatten();
+                                if let Some(name) = &username {
+                                    self.names.insert(peer, name.clone());
+                                }
+                                let from = Peer {
+                                    id: peer,
+                                    username,
+                                    lan: self.lan.contains(&peer),
+                                };
+                                let _ = self.events.send(Event::FileOffer {
+                                    from,
+                                    hash,
+                                    name,
+                                    size,
+                                    caption,
+                                });
+                                FileResponse::Ok
+                            }
+                        }
+                        FileRequest::Chunks { hash } => match self.offers.get_mut(&(peer, hash)) {
+                            Some(offer) => {
+                                offer.last_fetch = Some(Instant::now());
+                                FileResponse::Chunks(offer.chunks.concat())
+                            }
+                            None => FileResponse::Refused,
+                        },
+                        FileRequest::Chunk { hash, index } => self.serve_chunk(peer, hash, index),
+                        FileRequest::Decline { hash } => {
+                            if let Some(done) =
+                                self.offers.remove(&(peer, hash)).and_then(|o| o.done)
+                            {
+                                let _ = done.send(Err(io::Error::other("declined")));
+                            }
+                            FileResponse::Ok
+                        }
+                        FileRequest::Done { hash } => {
+                            if let Some(done) = self
+                                .offers
+                                .get_mut(&(peer, hash))
+                                .and_then(|o| o.done.take())
+                            {
+                                let _ = done.send(Ok(()));
+                            }
+                            FileResponse::Ok
+                        }
+                    };
+                    let _ = self
+                        .swarm
+                        .behaviour_mut()
+                        .file
+                        .send_response(channel, response);
+                }
+                request_response::Message::Response {
+                    request_id,
+                    response,
+                } => {
+                    self.dial_errors.remove(&peer);
+                    if let Some((_, reply)) = self.file_sends.remove(&request_id) {
+                        let _ = reply.send(Ok(response));
+                    }
+                }
+            },
+            request_response::Event::OutboundFailure {
+                peer,
+                request_id,
+                error,
+                ..
+            } => {
+                if let Some((_, reply)) = self.file_sends.remove(&request_id) {
+                    let reason = match (&error, self.dial_errors.remove(&peer)) {
+                        (request_response::OutboundFailure::DialFailure, Some(r)) => r,
+                        _ => error.to_string(),
+                    };
+                    let _ = reply.send(Err(io::Error::other(reason)));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Blocks the runner for one small read; fine for local disks.
+fn read_chunk(path: &Path, index: u64) -> io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(index * CHUNK_SIZE as u64))?;
+    let mut buf = Vec::with_capacity(CHUNK_SIZE);
+    file.take(CHUNK_SIZE as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+// The name is only a suggestion from the peer: keep the last path part, drop characters that
+// hide or reorder text, and avoid names Windows rejects or that hide the file.
+fn safe_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let clean: String = base
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        })
+        .map(|c| if ":*?\"<>|".contains(c) { '_' } else { c })
+        .collect();
+    let clean = clean
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' ']);
+    if clean.is_empty() {
+        "file".into()
+    } else {
+        clean.into()
+    }
 }
 
 fn dial_reason(error: &str) -> String {
@@ -474,6 +772,23 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_names() {
+        for (name, safe) in [
+            ("photo.jpg", "photo.jpg"),
+            ("../../.bashrc", "bashrc"),
+            ("/home/x/.ssh/authorized_keys", "authorized_keys"),
+            ("..\\..\\evil.exe", "evil.exe"),
+            ("invoice\u{202E}fdp.exe", "invoicefdp.exe"),
+            ("a:b?.txt", "a_b_.txt"),
+            ("..", "file"),
+            ("", "file"),
+            ("name. ", "name"),
+        ] {
+            assert_eq!(safe_file_name(name), safe, "{name:?}");
+        }
+    }
 
     #[test]
     fn public_addresses() {
