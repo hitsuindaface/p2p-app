@@ -44,6 +44,10 @@ pub enum FileRequest {
     Decline {
         hash: [u8; 32],
     },
+    // The receiver has the whole file and checked it.
+    Done {
+        hash: [u8; 32],
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

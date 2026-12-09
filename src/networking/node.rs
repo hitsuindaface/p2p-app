@@ -253,6 +253,18 @@ impl Node {
         if result.is_ok() {
             result = tokio::fs::rename(&part, dest).await;
         }
+        if result.is_ok() {
+            // In the background: the file is ours even if the sender is unreachable by now.
+            let node = self.clone();
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let stalled = || started.elapsed() > GIVE_UP;
+                let ok = |r| matches!(r, FileResponse::Ok).then_some(());
+                let _ = node
+                    .ask_until(from, FileRequest::Done { hash }, &stalled, ok)
+                    .await;
+            });
+        }
         if result.is_err() {
             let _ = tokio::fs::remove_file(&part).await;
         }

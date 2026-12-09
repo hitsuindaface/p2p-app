@@ -70,7 +70,7 @@ struct Offer {
     sent: u64,
     // When the receiver last fetched something; None until they accept.
     last_fetch: Option<Instant>,
-    // Resolved once the receiver has fetched every chunk, or declined.
+    // Resolved once the receiver reports the whole file arrived, or declined.
     done: Option<oneshot::Sender<io::Result<()>>>,
 }
 
@@ -529,11 +529,6 @@ impl Runner {
                 total: offer.size,
             });
         }
-        if offer.served.len() == offer.chunks.len()
-            && let Some(done) = offer.done.take()
-        {
-            let _ = done.send(Ok(()));
-        }
         FileResponse::Chunk(data)
     }
 
@@ -600,6 +595,16 @@ impl Runner {
                                 self.offers.remove(&(peer, hash)).and_then(|o| o.done)
                             {
                                 let _ = done.send(Err(io::Error::other("declined")));
+                            }
+                            FileResponse::Ok
+                        }
+                        FileRequest::Done { hash } => {
+                            if let Some(done) = self
+                                .offers
+                                .get_mut(&(peer, hash))
+                                .and_then(|o| o.done.take())
+                            {
+                                let _ = done.send(Ok(()));
                             }
                             FileResponse::Ok
                         }
