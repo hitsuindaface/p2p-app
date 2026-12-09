@@ -1,15 +1,19 @@
 // Temporary terminal frontend for testing the networking library; replaced by the real UI later.
 
 use std::io;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use libp2p::identity::Keypair;
 use p2p_app::{Config, Event, Identity, Node, Peer, default_relays};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const HELP: &str = "commands: list | send <index> <text> | quit (or Ctrl+C)";
+const HELP: &str =
+    "commands: list | send <index> <text> | sendfile <index or peer id> <path> | quit (or Ctrl+C)";
 
 // Usage: p2p-app [relay multiaddr]...  (no arguments: the default relays)
+// With P2P_ACCEPT_DIR set, every file offered is accepted and saved in that folder.
 pub async fn run() -> io::Result<()> {
     let mut relays: Vec<_> = std::env::args()
         .skip(1)
@@ -32,8 +36,20 @@ pub async fn run() -> io::Result<()> {
     // Filled by the event task as search results arrive; send looks up indexes here.
     let peers: Arc<Mutex<Vec<Peer>>> = Arc::default();
     let found = peers.clone();
+    let accept_dir = std::env::var_os("P2P_ACCEPT_DIR").map(PathBuf::from);
+    let receiver = node.clone();
     tokio::spawn(async move {
         while let Some(ev) = events.recv().await {
+            if let (
+                Some(dir),
+                Event::FileOffer {
+                    from, hash, name, ..
+                },
+            ) = (&accept_dir, &ev)
+            {
+                let dest = dir.join(format!("{}-{}", hex8(hash), name));
+                tokio::spawn(receive(receiver.clone(), from.id, *hash, dest));
+            }
             print_event(ev, &found);
         }
     });
@@ -60,6 +76,19 @@ pub async fn run() -> io::Result<()> {
                     .ok()
                     .and_then(|i| peers.lock().unwrap().get(i).cloned());
                 send(&node, peer, rest).await
+            }
+            "sendfile" => {
+                let (to, path) = rest.split_once(' ').unwrap_or((rest, ""));
+                let to = match to.parse::<usize>() {
+                    Ok(i) => peers.lock().unwrap().get(i).map(|p| p.id),
+                    Err(_) => to.parse().ok(),
+                };
+                match to {
+                    Some(to) if !path.is_empty() => {
+                        tokio::spawn(send_file(node.clone(), to, PathBuf::from(path)));
+                    }
+                    _ => println!("usage: sendfile <index or peer id> <path>"),
+                }
             }
             "quit" => break,
             _ => println!("{HELP}"),
@@ -89,6 +118,45 @@ async fn send(node: &Node, peer: Option<Peer>, args: &str) {
         ),
         Err(e) => println!("not sent: {e}"),
     }
+}
+
+async fn send_file(node: Node, to: libp2p::PeerId, path: PathBuf) {
+    let started = Instant::now();
+    let done = match node.offer_file(to, &path, "").await {
+        Ok((hash, done)) => {
+            println!("offered {} as {}", path.display(), hex8(&hash));
+            done.await
+        }
+        Err(e) => Err(e),
+    };
+    match done {
+        Ok(()) => println!(
+            "file sent: {} in {:.1}s",
+            path.display(),
+            started.elapsed().as_secs_f64()
+        ),
+        Err(e) => println!("file not sent: {}: {e}", path.display()),
+    }
+}
+
+async fn receive(node: Node, from: libp2p::PeerId, hash: [u8; 32], dest: PathBuf) {
+    let started = Instant::now();
+    let mut total = 0;
+    match node.accept_file(from, hash, &dest, |_, t| total = t).await {
+        Ok(()) => {
+            let secs = started.elapsed().as_secs_f64();
+            println!(
+                "file received: {} ({total} bytes) in {secs:.1}s, {:.0} KB/s",
+                dest.display(),
+                total as f64 / 1024.0 / secs.max(0.001)
+            )
+        }
+        Err(e) => println!("file not received: {}: {e}", dest.display()),
+    }
+}
+
+fn hex8(hash: &[u8; 32]) -> String {
+    hash[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn print_event(ev: Event, peers: &Mutex<Vec<Peer>>) {
