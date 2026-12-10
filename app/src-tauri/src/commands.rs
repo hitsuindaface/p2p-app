@@ -1,13 +1,17 @@
 // The bridge between the UI and the networking library.
 //
-// UI -> Rust (invoke):  get_profile, start_node, search, send_message
-// Rust -> UI (events):  "peer-found" Peer, "search-done", "message" Message
+// UI -> Rust (invoke):  get_profile, start_node, search, send_message,
+//                       safety_number, get_verified, set_verified, file_info, send_file
+// Rust -> UI (events):  "peer-found" Peer, "search-done", "message" Message,
+//                       "file-progress" FileProgress (once file transfer exists)
 //
 // The TypeScript side of this contract is app/src/api.ts. Change both together.
 //
 // Commands are async so they run on Tauri's tokio runtime: Node::start spawns tokio tasks
 // and would panic on the main thread, where sync commands run.
 
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,9 +24,11 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::profile::Profile;
+use crate::trust::{self, Trust, Verified};
 
 pub struct AppState {
     pub profile: Profile,
+    pub trust: Trust,
     // None until the user has picked a name and start_node has run.
     pub node: Mutex<Option<Node>>,
 }
@@ -183,6 +189,84 @@ pub async fn send_message(
     node.send(to, text.as_bytes())
         .await
         .map_err(|e| e.to_string())
+}
+
+// The 60-digit number both users compare to make sure nobody sits in between.
+#[tauri::command]
+pub async fn safety_number(state: State<'_, AppState>, peer_id: String) -> Result<String, String> {
+    let node = state.node()?;
+    trust::number(&node.me().id, &parse_peer(&peer_id)?)
+}
+
+// Every contact the user has marked as verified, keyed by PeerId.
+#[tauri::command]
+pub async fn get_verified(
+    state: State<'_, AppState>,
+) -> Result<BTreeMap<String, Verified>, String> {
+    state.trust.load().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_verified(
+    state: State<'_, AppState>,
+    peer_id: String,
+    name: String,
+    verified: bool,
+) -> Result<(), String> {
+    let peer = parse_peer(&peer_id)?;
+    // Only keys that have a safety number can be verified.
+    trust::public_key(&peer)?;
+    let record = verified.then(|| Verified {
+        name,
+        verified_at: now_ms(),
+    });
+    state
+        .trust
+        .set(&peer, record)
+        .map_err(|e| format!("could not save: {e}"))
+}
+
+#[derive(Serialize)]
+pub struct FileInfoDto {
+    path: String,
+    name: String,
+    size: u64,
+}
+
+// Name and size of files picked or dropped, so the UI can show them before sending.
+// Folders and unreadable paths are left out.
+#[tauri::command]
+pub async fn file_info(paths: Vec<String>) -> Result<Vec<FileInfoDto>, String> {
+    Ok(paths
+        .into_iter()
+        .filter_map(|path| {
+            let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+            let name = Path::new(&path).file_name()?.to_string_lossy().into_owned();
+            Some(FileInfoDto {
+                path,
+                name,
+                size: meta.len(),
+            })
+        })
+        .collect())
+}
+
+// Sends one file. While it runs, the backend emits "file-progress"
+// { transferId, sent, total } (bytes); the call resolves once the peer has the whole file.
+// TODO(networking): file transfer over the node. Until then this always fails.
+#[tauri::command]
+pub async fn send_file(
+    state: State<'_, AppState>,
+    peer_id: String,
+    path: String,
+    transfer_id: String,
+) -> Result<(), String> {
+    let _ = (state.node()?, parse_peer(&peer_id)?, path, transfer_id);
+    Err("file transfer is not available yet".into())
+}
+
+fn parse_peer(id: &str) -> Result<PeerId, String> {
+    id.parse().map_err(|_| "not a valid peer id".to_string())
 }
 
 fn check_username(name: &str) -> Result<String, String> {

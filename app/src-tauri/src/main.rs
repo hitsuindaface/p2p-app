@@ -3,6 +3,7 @@
 
 mod commands;
 mod profile;
+mod trust;
 
 use std::sync::Mutex;
 
@@ -12,9 +13,12 @@ use crate::commands::AppState;
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let profile = profile::Profile::from_args(app.handle())?;
             // Each profile gets its own web view data, so two copies of the app can run side by side.
+            // Tauri's own drag-and-drop stays on: it hands the UI real file paths, which the
+            // backend needs to stream files from disk (see api.ts onFileDrop).
             WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .title(profile.window_title())
                 .inner_size(960.0, 640.0)
@@ -22,6 +26,7 @@ fn main() {
                 .data_directory(profile.dir.join("webview"))
                 .build()?;
             app.manage(AppState {
+                trust: trust::Trust::new(&profile.dir),
                 profile,
                 node: Mutex::new(None),
             });
@@ -32,6 +37,11 @@ fn main() {
             commands::start_node,
             commands::search,
             commands::send_message,
+            commands::safety_number,
+            commands::get_verified,
+            commands::set_verified,
+            commands::file_info,
+            commands::send_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the app");
