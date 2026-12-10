@@ -31,6 +31,15 @@ impl Identity {
         Ok(Self { keypair })
     }
 
+    /// Wraps a key pair that is already in memory, for example one the networking
+    /// layer was started with. Identities are Ed25519 only (spec §2).
+    pub fn from_keypair(keypair: Keypair) -> Result<Self, CryptoError> {
+        if keypair.public().try_into_ed25519().is_err() {
+            return Err(CryptoError::KeyDecode);
+        }
+        Ok(Self { keypair })
+    }
+
     pub fn peer_id(&self) -> PeerId {
         self.keypair.public().to_peer_id()
     }
@@ -51,6 +60,7 @@ impl Identity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libp2p::identity::Keypair;
 
     #[test]
     fn save_and_load_gives_same_identity() {
@@ -99,6 +109,19 @@ mod tests {
         // if this fails, envelope check 4 rejects very message
         let id = Identity::generate();
         assert_eq!(id.swarm_keypair().public().to_peer_id(), id.peer_id());
+    }
+
+    #[test]
+    fn from_keypair_keeps_the_key_and_refuses_rsa() {
+        let pair = Keypair::generate_ed25519();
+        let id = Identity::from_keypair(pair.clone()).unwrap();
+        assert_eq!(id.peer_id(), pair.public().to_peer_id());
+        let rsa =
+            Keypair::rsa_from_pkcs8(&mut include_bytes!("test_rsa_key.der").to_vec()).unwrap();
+        assert!(matches!(
+            Identity::from_keypair(rsa),
+            Err(CryptoError::KeyDecode)
+        ));
     }
 
     #[test]

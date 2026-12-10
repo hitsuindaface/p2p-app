@@ -3,6 +3,7 @@ import {
   api,
   errorText,
   isMock,
+  type FileOffer,
   type OutgoingFile,
   type Peer,
   type Profile,
@@ -106,6 +107,20 @@ export default function App() {
             setUnread((u) => ({ ...u, [m.from.id]: (u[m.from.id] ?? 0) + 1 }));
           }
         },
+        fileOffer: (o) => {
+          upsertPeer(o.from);
+          addMessage(o.from.id, {
+            key: newKey("in"),
+            mine: false,
+            text: o.caption,
+            file: { name: o.name, size: o.size, sent: 0, offer: o },
+            at: o.at,
+            status: "sent",
+          });
+          if (selectedRef.current !== o.from.id) {
+            setUnread((u) => ({ ...u, [o.from.id]: (u[o.from.id] ?? 0) + 1 }));
+          }
+        },
         fileProgress: (p) => {
           const peerId = transfers.current.get(p.transferId);
           if (!peerId) return;
@@ -154,13 +169,9 @@ export default function App() {
     }
   };
 
-  // Sends the file, then its caption (if any) as a normal message.
-  // TODO(networking): carry the caption inside the file offer once that exists, so the
-  // receiver sees both as one message.
+  // Offers the file with its caption; resolves once the peer has downloaded it.
   const sendFile = async (peerId: string, file: OutgoingFile, caption = "", key = newKey("file")) => {
-    const existing = chats[peerId]?.find((m) => m.key === key);
-    const fileDone = existing?.file?.done ?? false;
-    if (!existing) {
+    if (!chats[peerId]?.some((m) => m.key === key)) {
       addMessage(peerId, {
         key,
         mine: true,
@@ -173,37 +184,59 @@ export default function App() {
       updateMessage(peerId, key, (m) => ({
         status: "sending",
         error: undefined,
-        file: m.file && (fileDone ? m.file : { ...m.file, sent: 0 }),
+        file: m.file && { ...m.file, sent: 0 },
       }));
     }
+    transfers.current.set(key, peerId);
     try {
-      if (!fileDone) {
-        transfers.current.set(key, peerId);
-        try {
-          await api.sendFile(peerId, file, key);
-        } finally {
-          transfers.current.delete(key);
-        }
-        updateMessage(peerId, key, (m) => ({
-          file: m.file && { ...m.file, sent: m.file.size, done: true },
-        }));
-      }
-      if (caption) await api.sendMessage(peerId, caption);
+      await api.sendFile(peerId, file, key, caption);
       updateMessage(peerId, key, (m) => ({
         status: "sent",
         // Everything is with the peer now; no need to keep the file for a retry.
-        file: m.file && { ...m.file, source: undefined },
+        file: m.file && { ...m.file, sent: m.file.size, source: undefined },
       }));
     } catch (e) {
       updateMessage(peerId, key, () => ({ status: "failed", error: errorText(e) }));
+    } finally {
+      transfers.current.delete(key);
     }
   };
 
-  // Files go one after another; the caption rides on the last one.
-  const sendFiles = async (peerId: string, files: OutgoingFile[], caption: string) => {
-    for (const [i, f] of files.entries()) {
-      await sendFile(peerId, f, i === files.length - 1 ? caption : "");
+  // All files are offered at once, so the peer sees them together; the caption rides on the last one.
+  const sendFiles = (peerId: string, files: OutgoingFile[], caption: string) => {
+    files.forEach((f, i) => sendFile(peerId, f, i === files.length - 1 ? caption : ""));
+  };
+
+  const accept = async (peerId: string, m: ChatMessage, offer: FileOffer) => {
+    updateMessage(peerId, m.key, (x) => ({
+      status: "sending",
+      error: undefined,
+      file: x.file && { ...x.file, sent: 0, offer: undefined },
+    }));
+    transfers.current.set(m.key, peerId);
+    try {
+      const saved = await api.acceptFile(offer, m.key);
+      updateMessage(peerId, m.key, (x) =>
+        saved
+          ? { status: "sent", file: x.file && { ...x.file, sent: x.file.size } }
+          : { status: "sent", file: x.file && { ...x.file, offer } },
+      );
+    } catch (e) {
+      // Keep the offer so the user can try again.
+      updateMessage(peerId, m.key, (x) => ({
+        status: "failed",
+        error: errorText(e),
+        file: x.file && { ...x.file, offer },
+      }));
+    } finally {
+      transfers.current.delete(m.key);
     }
+  };
+
+  const decline = async (peerId: string, m: ChatMessage, offer: FileOffer) => {
+    updateMessage(peerId, m.key, (x) => ({ file: x.file && { ...x.file, offer: undefined, declined: true } }));
+    // The sender may be gone; declined stays declined here either way.
+    await api.declineFile(offer).catch(() => {});
   };
 
   const retry = (peerId: string, m: ChatMessage) => {
@@ -270,6 +303,8 @@ export default function App() {
         onSend={(text) => peer && send(peer.id, text)}
         onSendFiles={(files, caption) => peer && sendFiles(peer.id, files, caption)}
         onRetry={(m) => peer && retry(peer.id, m)}
+        onAccept={(m) => peer && m.file?.offer && accept(peer.id, m, m.file.offer)}
+        onDecline={(m) => peer && m.file?.offer && decline(peer.id, m, m.file.offer)}
         onShowSafety={() => peer && setSafety({ peerId: peer.id, firstContact: false })}
         onFind={() => setFinding(true)}
       />

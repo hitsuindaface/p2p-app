@@ -29,6 +29,7 @@ fn main() {
                 trust: trust::Trust::new(&profile.dir),
                 profile,
                 node: Mutex::new(None),
+                transfers: Mutex::default(),
             });
             Ok(())
         })
@@ -42,6 +43,8 @@ fn main() {
             commands::set_verified,
             commands::file_info,
             commands::send_file,
+            commands::accept_file,
+            commands::decline_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the app");

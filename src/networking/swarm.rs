@@ -9,7 +9,9 @@ use libp2p::swarm::NetworkBehaviour;
 use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::{Multiaddr, Swarm, dcutr, identify, mdns, noise, ping, relay, tcp, yamux};
 
-use crate::networking::protocol::{CHAT_PROTOCOL, ChatRequest, ChatResponse};
+use crate::networking::protocol::{
+    CHAT_PROTOCOL, ChatRequest, ChatResponse, FILE_PROTOCOL, FileRequest, FileResponse,
+};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -53,6 +55,7 @@ mod behaviour {
         pub mdns: Toggle<mdns::tokio::Behaviour>,
         pub kad: kad::Behaviour<MemoryStore>,
         pub chat: request_response::cbor::Behaviour<ChatRequest, ChatResponse>,
+        pub file: request_response::cbor::Behaviour<FileRequest, FileResponse>,
     }
 }
 
@@ -93,6 +96,10 @@ pub(super) fn build(keypair: Keypair, tcp_port: u16, lan: bool) -> io::Result<Sw
                 ),
                 chat: request_response::cbor::Behaviour::new(
                     [(CHAT_PROTOCOL, ProtocolSupport::Full)],
+                    request_response::Config::default(),
+                ),
+                file: request_response::cbor::Behaviour::new(
+                    [(FILE_PROTOCOL, ProtocolSupport::Full)],
                     request_response::Config::default(),
                 ),
             })

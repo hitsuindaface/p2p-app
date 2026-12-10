@@ -1,16 +1,17 @@
 // The bridge between the UI and the networking library.
 //
 // UI -> Rust (invoke):  get_profile, start_node, search, send_message,
-//                       safety_number, get_verified, set_verified, file_info, send_file
+//                       safety_number, get_verified, set_verified, file_info, send_file,
+//                       accept_file, decline_file
 // Rust -> UI (events):  "peer-found" Peer, "search-done", "message" Message,
-//                       "file-progress" FileProgress (once file transfer exists)
+//                       "file-offer" FileOffer, "file-progress" FileProgress
 //
 // The TypeScript side of this contract is app/src/api.ts. Change both together.
 //
 // Commands are async so they run on Tauri's tokio runtime: Node::start spawns tokio tasks
 // and would panic on the main thread, where sync commands run.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,7 +22,7 @@ use p2p_app::networking::identity::MAX_USERNAME;
 use p2p_app::networking::protocol::MAX_PAYLOAD;
 use p2p_app::{Config, Event, Identity, Node, Peer};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::profile::Profile;
 use crate::trust::{self, Trust, Verified};
@@ -31,6 +32,8 @@ pub struct AppState {
     pub trust: Trust,
     // None until the user has picked a name and start_node has run.
     pub node: Mutex<Option<Node>>,
+    // The UI's transferId for each file being sent, by receiver and hash.
+    pub transfers: Mutex<HashMap<(PeerId, [u8; 32]), String>>,
 }
 
 impl AppState {
@@ -68,6 +71,26 @@ pub struct MessageDto {
     text: String,
     // Unix milliseconds, local receive time.
     at: u64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct FileOfferDto {
+    from: PeerDto,
+    // Hex; pass it back to accept_file or decline_file.
+    hash: String,
+    // From the peer: show it, but only save where the user picked.
+    name: String,
+    size: u64,
+    caption: String,
+    at: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileProgressDto {
+    transfer_id: String,
+    sent: u64,
+    total: u64,
 }
 
 #[derive(Serialize)]
@@ -148,6 +171,45 @@ pub async fn start_node(
             let sent = match ev {
                 Event::PeerFound(p) => app.emit("peer-found", PeerDto::from(&p)),
                 Event::SearchDone => app.emit("search-done", ()),
+                Event::FileOffer {
+                    from,
+                    hash,
+                    name,
+                    size,
+                    caption,
+                } => app.emit(
+                    "file-offer",
+                    FileOfferDto {
+                        from: PeerDto::from(&from),
+                        hash: blake3::Hash::from(hash).to_hex().to_string(),
+                        name,
+                        size,
+                        caption,
+                        at: now_ms(),
+                    },
+                ),
+                Event::FileProgress {
+                    to,
+                    hash,
+                    sent,
+                    total,
+                } => {
+                    let state = app.state::<AppState>();
+                    let id = state
+                        .transfers
+                        .lock()
+                        .ok()
+                        .and_then(|t| t.get(&(to, hash)).cloned());
+                    let Some(transfer_id) = id else { continue };
+                    app.emit(
+                        "file-progress",
+                        FileProgressDto {
+                            transfer_id,
+                            sent,
+                            total,
+                        },
+                    )
+                }
                 Event::Message { from, data } => app.emit(
                     "message",
                     MessageDto {
@@ -251,18 +313,79 @@ pub async fn file_info(paths: Vec<String>) -> Result<Vec<FileInfoDto>, String> {
         .collect())
 }
 
-// Sends one file. While it runs, the backend emits "file-progress"
-// { transferId, sent, total } (bytes); the call resolves once the peer has the whole file.
-// TODO(networking): file transfer over the node. Until then this always fails.
+// Offers one file, with an optional caption shown along with it. While the peer downloads it
+// the backend emits "file-progress" { transferId, sent, total } (bytes); the call resolves once
+// the peer has the whole file, and fails if they decline.
 #[tauri::command]
 pub async fn send_file(
     state: State<'_, AppState>,
     peer_id: String,
     path: String,
     transfer_id: String,
+    caption: Option<String>,
 ) -> Result<(), String> {
-    let _ = (state.node()?, parse_peer(&peer_id)?, path, transfer_id);
-    Err("file transfer is not available yet".into())
+    let node = state.node()?;
+    let to = parse_peer(&peer_id)?;
+    let (hash, done) = node
+        .offer_file(to, Path::new(&path), caption.as_deref().unwrap_or(""))
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut t) = state.transfers.lock() {
+        t.insert((to, hash), transfer_id);
+    }
+    let result = done.await.map_err(|e| e.to_string());
+    if let Ok(mut t) = state.transfers.lock() {
+        t.remove(&(to, hash));
+    }
+    result
+}
+
+// Downloads a file from a "file-offer" to `path`, a new file the user picked. Progress arrives
+// as "file-progress" with this transferId; resolves once the whole file is saved and checked.
+#[tauri::command]
+pub async fn accept_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer_id: String,
+    hash: String,
+    path: String,
+    transfer_id: String,
+) -> Result<(), String> {
+    let node = state.node()?;
+    node.accept_file(
+        parse_peer(&peer_id)?,
+        parse_hash(&hash)?,
+        Path::new(&path),
+        |sent, total| {
+            let progress = FileProgressDto {
+                transfer_id: transfer_id.clone(),
+                sent,
+                total,
+            };
+            let _ = app.emit("file-progress", progress);
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn decline_file(
+    state: State<'_, AppState>,
+    peer_id: String,
+    hash: String,
+) -> Result<(), String> {
+    state
+        .node()?
+        .decline_file(parse_peer(&peer_id)?, parse_hash(&hash)?)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn parse_hash(hex: &str) -> Result<[u8; 32], String> {
+    blake3::Hash::from_hex(hex)
+        .map(|h| *h.as_bytes())
+        .map_err(|_| "not a valid file hash".to_string())
 }
 
 fn parse_peer(id: &str) -> Result<PeerId, String> {

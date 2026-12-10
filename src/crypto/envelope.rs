@@ -11,6 +11,11 @@ const DOMAIN: &[u8] = b"p2pmsg-envelope-v1";
 const VERSION: u8 = 1;
 pub const MAX_BODY: usize = 64 * 1024;
 pub const MAX_WIRE: usize = 72 * 1024;
+/// Upper bound on how many bytes `seal` adds around a body: field names, msg_id,
+/// sender key, recipient, timestamp, kind, length headers and the signature.
+/// A transport with a fixed message size can carry bodies up to its size minus this.
+/// Checked against the worst case in `worst_case_overhead_is_within_max_overhead`.
+pub const MAX_OVERHEAD: usize = 300; // worst case measured: 283
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -282,6 +287,27 @@ mod tests {
                 .body,
             body
         );
+    }
+
+    #[test]
+    fn worst_case_overhead_is_within_max_overhead() {
+        // Largest CBOR encodings: every msg_id byte >= 24, the biggest timestamp,
+        // the longest kind name, and each body length at a length-header boundary.
+        let (alice, bob) = (Identity::generate(), Identity::generate());
+        for len in [0, 23, 24, 255, 256, 4096, 65535, MAX_BODY] {
+            let p = Payload {
+                msg_id: [0xff; 16],
+                timestamp: u64::MAX,
+                kind: Kind::FileOffer,
+                ..payload(&alice, &bob, &vec![0xff; len])
+            };
+            let wire = signed(&alice, &p);
+            assert!(
+                wire.len() - len <= MAX_OVERHEAD,
+                "body {len}: overhead {} > {MAX_OVERHEAD}",
+                wire.len() - len
+            );
+        }
     }
 
     #[test]

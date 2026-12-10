@@ -43,9 +43,9 @@ This document covers the P2P messenger as planned for meeting 3: peer discovery 
 | T3 | Impersonating a known contact | Active attacker, malicious peer | The remote PeerId must match the pinned key; on a key change the app blocks the connection and warns the user | Planned |
 | T4 | Message tampering | Active attacker | Noise provides integrity; envelopes are also signed with the sender's identity key | Planned |
 | T5 | Replaying old messages | Active attacker | Unique `msg_id` per message; duplicates rejected | Planned |
-| T6 | Unsolicited messages or files from strangers | Malicious peer | Unknown peers can only send a contact request; nothing else is accepted until it is approved | Planned |
+| T6 | Unsolicited messages or files from strangers | Malicious peer | Unknown peers can only send a contact request; nothing else is accepted until it is approved | Partly: `Node::set_contacts` refuses chat and files from non-contacts; the contact request protocol is not built yet |
 | T7 | Malformed input crashes or exploits the client | Malicious peer | Rust memory safety; size limits on all messages; no `unwrap()` on network input; fuzzing the parser in CI | Planned |
-| T8 | Corrupted oro swapped file chunks | Active attacker, malicious peer | Every chunk verified with BLAKE3 hash before it is written to disk | Planned |
+| T8 | Corrupted or swapped file chunks | Active attacker, malicious peer | The file id is the BLAKE3 hash of all chunk hashes; the list is checked against the id and every chunk against the list before it is written; the file is only moved into place when all chunks passed | Done |
 | T9 | Reading history from a stolen device | Device thief | SQLCipher database with a key derived from the passphrase via Argon2id | Planned |
 | T10 | Stealing the identity key from disk | Device thief | Key stored encrypted (OS keychain or passphrase-derived key); wiped from memory after use with `zeroize` | Planned |
 | T11 | Keys or plaintext leaking into logs | Any | Never log secrets or message bodies; checked in code review | Planned |
