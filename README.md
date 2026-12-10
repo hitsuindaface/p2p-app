@@ -38,6 +38,19 @@ winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passi
 
 Open a new terminal afterwards so `cargo` is on your PATH.
 
+**Node.js 22 for the desktop app** (Linux, macOS and WSL)
+
+The desktop app in `app/` needs Node.js 22.12 or newer (20.19 also works), and
+`cargo xtask check` checks the app too. The versions from `apt` and Homebrew can
+be too old, so install Node with [nvm](https://github.com/nvm-sh/nvm#installing-and-updating),
+then in a new terminal:
+
+```bash
+nvm install 22
+```
+
+On Windows, `cargo xtask setup` in the next step installs Node.js LTS with `winget`.
+
 ### 2. Install everything else
 
 ```bash
@@ -46,7 +59,9 @@ cargo xtask setup
 
 This reads [`.dependencies`](.dependencies) and installs what your system needs:
 system libraries with `apt` on Linux, Xcode Command Line Tools on macOS, and
-Perl and WebView2 with `winget` on Windows. It skips anything already installed.
+Perl, WebView2 and Node.js with `winget` on Windows. It skips anything already
+installed. On Linux and macOS it does not install Node.js; it tells you how if
+Node is missing or too old.
 
 To check what is installed without changing anything:
 
@@ -72,12 +87,15 @@ The commands are the same on Windows, Linux and macOS.
 | `cargo test`        | Run the tests                                                   |
 | `cargo fmt`         | Format the code                                                 |
 | `cargo lint`        | Run clippy and treat warnings as errors                         |
-| `cargo xtask check` | Format check, lint and tests: the same checks as CI             |
+| `cargo xtask check` | Format check, lint and tests, then the same for the desktop app: the same checks as CI |
+| `cargo xtask check-app` | Only the desktop app checks (`app/`): npm build, then format check, lint and tests |
 | `cargo xtask recap` | Start of the day: latest code, Rust update check, tool check, build |
 | `cargo xtask setup` | Install everything in `.dependencies`                           |
 | `cargo xtask doctor`| Check that everything is installed                              |
 
-Run `cargo xtask check` before you open a pull request.
+Run `cargo xtask check` before you open a pull request. It also checks the
+desktop app in `app/`, which is its own Cargo project and is not part of the
+root workspace, so it needs Node.js (see Getting started).
 CI runs the same command on Windows, Linux and macOS for every pull request
 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 

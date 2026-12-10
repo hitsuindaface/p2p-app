@@ -46,4 +46,14 @@ Git.Git
 Rustlang.Rustup
 StrawberryPerl.StrawberryPerl          # Perl, needed to build OpenSSL from source
 Microsoft.EdgeWebView2Runtime          # Tauri: already on Windows 11
+OpenJS.NodeJS.LTS                      # Node.js for the desktop app (app/); see [node]
 Microsoft.VisualStudio.2022.BuildTools | --wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended
+
+
+[node]
+# Node.js for the desktop app's frontend in app/ (Vite needs ^20.19.0 or >=22.12.0).
+# The lowest version that is accepted. 20.19 or a newer 20.x also works.
+# Linux and macOS: setup does not install Node, because apt and Homebrew can give
+# a version that is too old. Install Node 22 with nvm; setup tells you how.
+# Windows: setup installs OpenJS.NodeJS.LTS with winget (see [winget]).
+22.12
