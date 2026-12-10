@@ -121,6 +121,7 @@ request is done, and which test proves each success criterion and threat.
 cargo test                       # unit, property and integration tests
 cargo test -- --ignored          # also the tests that use the real network
 bash testlab/smoke.sh            # two nodes in Docker (see testlab/README.md)
+python3 testlab/c1.py            # measure criterion C1 over 20 fresh runs in Docker
 ```
 
 ## Adding a dependency

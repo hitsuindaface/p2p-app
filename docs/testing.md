@@ -80,7 +80,7 @@ is used by the node.
 
 | ID | What proves it | Tests that exist today | Status |
 | --- | --- | --- | --- |
-| C1 | Lab script: 20 fresh container pairs, discovery time and median latency of 50 messages. Then three real laptops. | `two_nodes::c1_two_nodes_find_each_other_and_chat` (ignored until the LAN-only mode exists), `testlab/smoke.sh` (one run, nightly) | partly |
+| C1 | Lab script: 20 fresh container pairs, discovery time and median latency of 50 messages. Then three real laptops. | `two_nodes::c1_two_nodes_find_each_other_and_chat` (ignored until the LAN-only mode exists), `testlab/smoke.sh` (one run, nightly), `testlab/c1.py` (20 fresh runs in the lab, nightly; see [testlab/README.md](../testlab/README.md)). Three real laptops not done yet. | partly |
 | C2 | Lab script: 10 transfers of 1 GB under `netem rate`, hash check, `iperf3` baseline, random kill and resume. | None. File transfer is not written yet. | missing |
 | C3 | Leak test (C3 canaries, see T1, T9), man-in-the-middle container (T2, T3), 1 hour `cargo-fuzz` (T7). | See T1, T2, T3, T7, T9. Property tests stand in for fuzzing until `cargo-fuzz` is set up. | partly |
 | C4 | Home-to-home trials (10 tries per pair, direct and relay counted apart), user test with SUS. | None. Lab NAT simulation is optional and is not evidence for C4. | manual |
