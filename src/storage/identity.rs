@@ -21,8 +21,17 @@ impl Store {
         if let Some(found) = self.identity()? {
             return Ok(found);
         }
+        self.import_identity(Identity::generate(), username)
+    }
+
+    /// Stores a key pair made elsewhere, for example one from an older key file.
+    /// Fails if this database already has an identity.
+    pub fn import_identity(
+        &self,
+        identity: Identity,
+        username: Option<&str>,
+    ) -> Result<StoredIdentity, StorageError> {
         check_username(username)?;
-        let identity = Identity::generate();
         let created_at = now_ms();
         self.conn.execute(
             "INSERT INTO identity (id, keypair, username, created_at) VALUES (1, ?1, ?2, ?3)",
@@ -33,6 +42,19 @@ impl Store {
             username: username.map(str::to_owned),
             created_at,
         })
+    }
+
+    /// Takes effect for others the next time the node starts.
+    pub fn set_username(&self, username: Option<&str>) -> Result<(), StorageError> {
+        check_username(username)?;
+        let n = self.conn.execute(
+            "UPDATE identity SET username = ?1 WHERE id = 1",
+            params![username],
+        )?;
+        if n == 0 {
+            return Err(StorageError::Corrupt("identity"));
+        }
+        Ok(())
     }
 
     pub fn identity(&self) -> Result<Option<StoredIdentity>, StorageError> {
@@ -83,6 +105,19 @@ mod tests {
         let second = store.load_or_create_identity(Some("ignored")).unwrap();
         assert_eq!(first.identity.peer_id(), second.identity.peer_id());
         assert_eq!(second.username.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn imported_identity_keeps_its_key_and_can_be_renamed() {
+        let (_dir, store) = test_util::store();
+        let id = Identity::generate();
+        let peer = id.peer_id();
+        store.import_identity(id, Some("bob")).unwrap();
+        assert!(store.import_identity(Identity::generate(), None).is_err());
+        store.set_username(Some("robert")).unwrap();
+        let loaded = store.load_or_create_identity(None).unwrap();
+        assert_eq!(loaded.identity.peer_id(), peer);
+        assert_eq!(loaded.username.as_deref(), Some("robert"));
     }
 
     #[test]

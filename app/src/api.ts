@@ -19,6 +19,8 @@ export interface Peer {
 }
 
 export interface IncomingMessage {
+  // Same as the key of this message in history().
+  key: string;
   from: Peer;
   text: string;
   // Unix milliseconds, local receive time.
@@ -27,7 +29,13 @@ export interface IncomingMessage {
 
 export interface Profile {
   profile: string;
-  savedName: string | null;
+  // False on first launch: ask for a name and a new passphrase instead of the existing one.
+  exists: boolean;
+  // First launch after an older version that kept the key in a plain file: that key is moved
+  // into the database, so the peer id stays the same. legacyName pre-fills the name field.
+  hasLegacyIdentity: boolean;
+  legacyName: string | null;
+  minPassphraseChars: number;
   // Set when the node already runs (for example after a reload).
   me: Peer | null;
   maxNameBytes: number;
@@ -67,6 +75,17 @@ export interface FileProgress {
   total: number;
 }
 
+// A saved message, loaded from the encrypted database.
+export interface HistoryMessage {
+  // For own messages, the msgId to pass back to sendMessage on a retry.
+  key: string;
+  mine: boolean;
+  text: string;
+  at: number;
+  // A message still unconfirmed when the app closed comes back as failed.
+  status: "sent" | "failed";
+}
+
 export interface Handlers {
   peerFound(peer: Peer): void;
   searchDone(): void;
@@ -84,17 +103,31 @@ export interface DropHandlers {
 
 export interface Api {
   getProfile(): Promise<Profile>;
-  startNode(username: string): Promise<Peer>;
+  // Opens the encrypted database and starts the node. On first launch (profile.exists is
+  // false) this creates the database with the passphrase and an identity named `username`.
+  // Resolves null if the database has no identity yet (an interrupted first launch): call
+  // again with a username.
+  unlock(passphrase: string, username?: string): Promise<Peer | null>;
+  // Saved now; others see it after the app restarts.
+  setName(name: string): Promise<void>;
   // Results arrive through Handlers.peerFound, then one searchDone within about 10 s.
   search(): Promise<void>;
-  // Resolves once the peer confirmed it got the message.
-  sendMessage(peerId: string, text: string): Promise<void>;
+  // Resolves once the peer confirmed it got the message. msgId comes from newMsgId(); a retry
+  // passes the same one so the saved copy is updated rather than duplicated.
+  sendMessage(peerId: string, text: string, msgId: string): Promise<void>;
   subscribe(h: Handlers): () => void;
 
   // Twelve groups of five digits; the same on both sides.
   safetyNumber(peerId: string): Promise<string>;
   getVerified(): Promise<Record<string, VerifiedRecord>>;
   setVerified(peerId: string, name: string, verified: boolean): Promise<void>;
+
+  // Chat history. Only kept for peers the user said yes to (saveHistory true); null = not asked.
+  // Turning it off deletes what was saved.
+  historyChats(): Promise<Peer[]>;
+  history(peerId: string): Promise<HistoryMessage[]>;
+  getSaveHistory(peerId: string): Promise<boolean | null>;
+  setSaveHistory(peerId: string, name: string, save: boolean): Promise<void>;
 
   // Empty when the user cancels.
   pickFiles(): Promise<OutgoingFile[]>;
@@ -114,9 +147,10 @@ const fileInfo = (paths: string[]): Promise<OutgoingFile[]> =>
 
 const tauriApi: Api = {
   getProfile: () => invoke("get_profile"),
-  startNode: (username) => invoke("start_node", { username }),
+  unlock: (passphrase, username) => invoke("unlock", { passphrase, username }),
+  setName: (name) => invoke("set_name", { name }),
   search: () => invoke("search"),
-  sendMessage: (peerId, text) => invoke("send_message", { peerId, text }),
+  sendMessage: (peerId, text, msgId) => invoke("send_message", { peerId, text, msgId }),
   subscribe(h) {
     const pending: Promise<UnlistenFn>[] = [
       listen<Peer>("peer-found", (e) => h.peerFound(e.payload)),
@@ -131,6 +165,11 @@ const tauriApi: Api = {
   safetyNumber: (peerId) => invoke("safety_number", { peerId }),
   getVerified: () => invoke("get_verified"),
   setVerified: (peerId, name, verified) => invoke("set_verified", { peerId, name, verified }),
+
+  historyChats: () => invoke("get_history_chats"),
+  history: (peerId) => invoke("get_history", { peerId }),
+  getSaveHistory: (peerId) => invoke("get_save_history", { peerId }),
+  setSaveHistory: (peerId, name, save) => invoke("set_save_history", { peerId, name, save }),
 
   async pickFiles() {
     const picked = await open({ multiple: true, directory: false });
@@ -175,24 +214,48 @@ function mockApi(): Api {
   let handlers: Handlers | null = null;
   let me: Peer | null = null;
   const verified: Record<string, VerifiedRecord> = {};
+  const saveHistory: Record<string, boolean> = {};
+  const history: Record<string, HistoryMessage[]> = {};
+  const remember = (peerId: string, key: string, mine: boolean, text: string) => {
+    const list = (history[peerId] ??= []);
+    if (saveHistory[peerId] && !list.some((m) => m.key === key)) {
+      list.push({ key, mine, text, at: Date.now(), status: "sent" });
+    }
+  };
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   return {
     async getProfile() {
-      return { profile: "mock", savedName: null, me, maxNameBytes: 32, maxMessageBytes: 1022 };
+      return {
+        profile: "mock",
+        exists: false,
+        hasLegacyIdentity: false,
+        legacyName: null,
+        minPassphraseChars: 8,
+        me,
+        maxNameBytes: 32,
+        maxMessageBytes: 1022,
+      };
     },
-    async startNode(username) {
-      me = { id: "12D3KooWMockMe0000000000000000000000000000000000me", name: username, lan: true };
+    async unlock(_passphrase, username) {
+      await wait(400);
+      me ??= { id: "12D3KooWMockMe0000000000000000000000000000000000me", name: username ?? "me", lan: true };
       return me;
     },
+    async setName() {},
     async search() {
       peers.forEach((p, i) => setTimeout(() => handlers?.peerFound(p), 300 + i * 700));
       setTimeout(() => handlers?.searchDone(), 300 + peers.length * 700);
     },
-    async sendMessage(peerId, text) {
+    async sendMessage(peerId, text, msgId) {
       await wait(250);
       const peer = peers.find((p) => p.id === peerId);
       if (!peer || peer.name === "bob") throw new Error("peer is offline or not connected to our relay");
-      setTimeout(() => handlers?.message({ from: peer, text: `echo: ${text}`, at: Date.now() }), 900);
+      remember(peerId, msgId, true, text);
+      setTimeout(() => {
+        const key = `in-${newMsgId()}`;
+        remember(peerId, key, false, `echo: ${text}`);
+        handlers?.message({ key, from: peer, text: `echo: ${text}`, at: Date.now() });
+      }, 900);
     },
     subscribe(h) {
       handlers = h;
@@ -218,6 +281,20 @@ function mockApi(): Api {
     async setVerified(peerId, name, on) {
       if (on) verified[peerId] = { name, verifiedAt: Date.now() };
       else delete verified[peerId];
+    },
+
+    async historyChats() {
+      return peers.filter((p) => saveHistory[p.id] && history[p.id]?.length);
+    },
+    async history(peerId) {
+      return [...(history[peerId] ?? [])];
+    },
+    async getSaveHistory(peerId) {
+      return peerId in saveHistory ? saveHistory[peerId] : null;
+    },
+    async setSaveHistory(peerId, _name, save) {
+      saveHistory[peerId] = save;
+      if (!save) delete history[peerId];
     },
 
     pickFiles: () =>
@@ -301,6 +378,10 @@ function fromFileList(list: FileList | null): OutgoingFile[] {
 const inTauri = "__TAURI_INTERNALS__" in window;
 export const api: Api = inTauri ? tauriApi : mockApi();
 export const isMock = !inTauri;
+
+// 16 random bytes as hex: the id of an outgoing message.
+export const newMsgId = () =>
+  [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
 export const byteLength = (s: string) => new TextEncoder().encode(s).length;
 

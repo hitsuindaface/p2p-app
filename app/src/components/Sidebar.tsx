@@ -1,5 +1,5 @@
-import { useState } from "react";
-import type { Peer, VerifiedRecord } from "../api";
+import { useState, type FormEvent } from "react";
+import { byteLength, errorText, type Peer, type VerifiedRecord } from "../api";
 import { Avatar } from "./Avatar";
 import type { ChatMessage } from "./ChatView";
 import { ShieldIcon } from "./FindPeople";
@@ -17,10 +17,32 @@ interface Props {
   selected: string | null;
   onSelect(id: string): void;
   onFind(): void;
+  maxNameBytes: number;
+  onRename(name: string): Promise<void>;
 }
 
-export function Sidebar({ me, chats, verified, unread, selected, onSelect, onFind }: Props) {
+export function Sidebar(props: Props) {
+  const { me, chats, verified, unread, selected, onSelect, onFind, maxNameBytes, onRename } = props;
   const [copied, setCopied] = useState(false);
+  // The name being typed while renaming; null when not renaming.
+  const [draft, setDraft] = useState<string | null>(null);
+  const [renamed, setRenamed] = useState(false);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const draftOk = draft !== null && draft.trim() !== "" && byteLength(draft.trim()) <= maxNameBytes;
+
+  const rename = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!draftOk) return;
+    setRenameError(null);
+    try {
+      await onRename(draft);
+      setDraft(null);
+      setRenamed(true);
+    } catch (err) {
+      setRenameError(errorText(err));
+    }
+  };
+
   const copyId = () => {
     navigator.clipboard.writeText(me.id).then(() => {
       setCopied(true);
@@ -33,7 +55,26 @@ export function Sidebar({ me, chats, verified, unread, selected, onSelect, onFin
       <div className="me">
         <Avatar peer={me} />
         <div className="me-text">
-          <div className="name">{me.name}</div>
+          {draft === null ? (
+            <button className="link name" title="Change your name" onClick={() => setDraft(me.name)}>
+              {me.name}
+            </button>
+          ) : (
+            <form className="rename" onSubmit={rename}>
+              <input
+                autoFocus
+                value={draft}
+                aria-label="Your name"
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => e.key === "Escape" && setDraft(null)}
+              />
+              <button type="submit" className="small" disabled={!draftOk}>
+                Save
+              </button>
+            </form>
+          )}
+          {renameError && <div className="small error">{renameError}</div>}
+          {renamed && <div className="small muted">Others see the new name after a restart.</div>}
           <button className="link mono small" title="Copy your peer id" onClick={copyId}>
             {copied ? "copied" : short(me.id)}
           </button>

@@ -40,6 +40,12 @@ interface Props {
   messages: ChatMessage[];
   maxBytes: number;
   verified: VerifiedRecord | undefined;
+  // Whether messages with this peer are saved on this device; null = not asked yet,
+  // undefined = not loaded yet. Turning it off deletes the saved messages.
+  saveHistory: boolean | null | undefined;
+  onSetSaveHistory(save: boolean): Promise<void>;
+  // Set when the history setting could not be read.
+  historyLoadError: string | undefined;
   // Name of a verified contact this peer shares a name with.
   lookalike: string | null;
   onSend(text: string): void;
@@ -58,6 +64,9 @@ export function ChatView(props: Props) {
     messages,
     maxBytes,
     verified,
+    saveHistory,
+    onSetSaveHistory,
+    historyLoadError,
     lookalike,
     onSend,
     onSendFiles,
@@ -70,6 +79,8 @@ export function ChatView(props: Props) {
   const [draft, setDraft] = useState("");
   const [dragging, setDragging] = useState(false);
   const [pickError, setPickError] = useState<string | null>(null);
+  const [confirmOff, setConfirmOff] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   // Files waiting in the composer, per chat, until the user presses Send.
   const [staged, setStaged] = useState<Record<string, OutgoingFile[]>>({});
   const end = useRef<HTMLDivElement>(null);
@@ -90,6 +101,12 @@ export function ChatView(props: Props) {
   );
   const stageRef = useRef(stage);
   stageRef.current = stage;
+
+  // These belong to one chat; the view itself stays mounted when the chat changes.
+  useEffect(() => {
+    setConfirmOff(false);
+    setHistoryError(null);
+  }, [peerId]);
 
   // Block body on purpose: an effect must return nothing or a cleanup function, and in
   // current WebView2 scrollIntoView returns a value, which React then calls as cleanup.
@@ -146,6 +163,14 @@ export function ChatView(props: Props) {
       send();
     }
   };
+  const historyAction = async (action: () => Promise<void>) => {
+    setHistoryError(null);
+    try {
+      await action();
+    } catch (e) {
+      setHistoryError(errorText(e));
+    }
+  };
   const attach = async () => {
     setPickError(null);
     try {
@@ -167,6 +192,22 @@ export function ChatView(props: Props) {
           </div>
           <div className="mono small muted" title="Peer id">{peer.id}</div>
         </div>
+        {typeof saveHistory === "boolean" && (
+          <button
+            className="ghost small"
+            title="Keep this chat on this device, encrypted with your passphrase"
+            onBlur={() => setConfirmOff(false)}
+            onClick={() => {
+              // Turning it off deletes the saved messages. window.confirm is not reliable in
+              // the web view, so ask with a second click.
+              if (saveHistory && !confirmOff) return setConfirmOff(true);
+              setConfirmOff(false);
+              historyAction(() => onSetSaveHistory(!saveHistory));
+            }}
+          >
+            {confirmOff ? "Delete saved messages?" : `History ${saveHistory ? "on" : "off"}`}
+          </button>
+        )}
         <button className="ghost small" onClick={onShowSafety} title="Compare safety numbers">
           Safety number
         </button>
@@ -192,6 +233,23 @@ export function ChatView(props: Props) {
             </button>
           </div>
         )
+      )}
+
+      {saveHistory === null && (
+        <div className="trust-banner small">
+          <span>Save your messages with {peer.name} on this device? They are stored encrypted.</span>
+          <span className="banner-actions">
+            <button className="link" onClick={() => historyAction(() => onSetSaveHistory(true))}>
+              Save
+            </button>
+            <button className="link" onClick={() => historyAction(() => onSetSaveHistory(false))}>
+              Don't save
+            </button>
+          </span>
+        </div>
+      )}
+      {(historyError ?? historyLoadError) && (
+        <div className="trust-banner danger small">{historyError ?? historyLoadError}</div>
       )}
 
       <div className="messages">

@@ -111,7 +111,11 @@ input:focus, textarea:focus { border-color: var(--accent); }
   padding: 16px;
   border-bottom: 1px solid var(--line);
 }
-.me-text { min-width: 0; }
+.me-text { min-width: 0; flex: 1; }
+/* Your name: click to rename. Looks like the plain name, not like a link. */
+button.link.name { display: block; max-width: 100%; color: var(--text); font-weight: 600; text-align: left; }
+.rename { display: flex; gap: 6px; }
+.rename input { padding: 4px 8px; min-width: 0; }
 .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .peers-head {
@@ -190,7 +194,10 @@ input:focus, textarea:focus { border-color: var(--accent); }
   border-bottom: 1px solid var(--line);
   background: var(--panel);
 }
-.chat-head > div { min-width: 0; flex: 1; }
+/* The 140px basis lets the buttons wrap below the name when the window is narrow. */
+.chat-head { flex-wrap: wrap; }
+.chat-head > div { min-width: 0; flex: 1 1 140px; }
+.chat-head button { flex: none; white-space: nowrap; }
 .chat-head .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .messages {
@@ -335,6 +342,7 @@ button.ghost:hover { border-color: var(--muted); }
   color: var(--danger);
 }
 .trust-banner button { flex: none; }
+.banner-actions { display: flex; gap: 12px; flex: none; }
 
 /* ---------------------------------------------------------------- files */
 

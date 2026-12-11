@@ -3,6 +3,7 @@ import {
   api,
   errorText,
   isMock,
+  newMsgId,
   type FileOffer,
   type OutgoingFile,
   type Peer,
@@ -38,6 +39,10 @@ export default function App() {
   const [unread, setUnread] = useState<Record<string, number>>({});
   const [selected, setSelected] = useState<string | null>(null);
   const [verified, setVerified] = useState<Record<string, VerifiedRecord>>({});
+  // Whether chat history is kept per peer: absent = not loaded, null = not asked yet.
+  const [saveHistory, setSaveHistory] = useState<Record<string, boolean | null>>({});
+  // Why the history setting of a chat could not be read, shown in that chat.
+  const [historyErrors, setHistoryErrors] = useState<Record<string, string>>({});
   const [finding, setFinding] = useState(false);
   const [safety, setSafety] = useState<{ peerId: string; firstContact: boolean } | null>(null);
 
@@ -89,6 +94,38 @@ export default function App() {
       .catch((e) => setFatal(`Could not load verified contacts: ${errorText(e)}`));
   }, [me]);
 
+  // Saved chats come back as soon as the database is unlocked, even before their peers are online.
+  // Keyed on the id, not `me`, so a rename does not load everything again.
+  const meId = me?.id;
+  useEffect(() => {
+    if (!meId) return;
+    let cancelled = false;
+    (async () => {
+      const list = await api.historyChats();
+      const loaded = await Promise.all(list.map((p) => api.history(p.id)));
+      if (cancelled) return;
+      // Peers already seen this session keep their live name and LAN flag.
+      setPeers((known) => [...known, ...list.filter((p) => !known.some((k) => k.id === p.id))]);
+      setSaveHistory((s) => ({ ...s, ...Object.fromEntries(list.map((p) => [p.id, true])) }));
+      setChats((c) => {
+        const next = { ...c };
+        list.forEach((p, i) => {
+          // Messages that arrived meanwhile are also saved; keep the live copy of those.
+          const live = new Map((c[p.id] ?? []).map((m) => [m.key, m]));
+          const saved = loaded[i].map((m) => live.get(m.key) ?? m);
+          const keys = new Set(saved.map((m) => m.key));
+          next[p.id] = [...saved, ...(c[p.id] ?? []).filter((m) => !keys.has(m.key))].sort(
+            (a, b) => a.at - b.at,
+          );
+        });
+        return next;
+      });
+    })().catch((e) => !cancelled && setFatal(`Could not load saved messages: ${errorText(e)}`));
+    return () => {
+      cancelled = true;
+    };
+  }, [meId]);
+
   useEffect(
     () =>
       api.subscribe({
@@ -97,7 +134,7 @@ export default function App() {
         message: (m) => {
           upsertPeer(m.from);
           addMessage(m.from.id, {
-            key: newKey("in"),
+            key: m.key,
             mine: false,
             text: m.text,
             at: m.at,
@@ -148,6 +185,12 @@ export default function App() {
   const select = (id: string) => {
     setSelected(id);
     setUnread((u) => ({ ...u, [id]: 0 }));
+    if (!(id in saveHistory)) {
+      api
+        .getSaveHistory(id)
+        .then((v) => setSaveHistory((s) => (id in s ? s : { ...s, [id]: v })))
+        .catch((e) => setHistoryErrors((h) => ({ ...h, [id]: errorText(e) })));
+    }
     // First contact: offer to compare safety numbers once, unless already verified.
     if (!verified[id] && !prompted.has(id)) {
       markPrompted(id);
@@ -155,14 +198,15 @@ export default function App() {
     }
   };
 
-  const send = async (peerId: string, text: string, key = newKey("out")) => {
+  // The key doubles as the message id in the saved history, so a retry updates the saved copy.
+  const send = async (peerId: string, text: string, key = newMsgId()) => {
     if (!chats[peerId]?.some((m) => m.key === key)) {
       addMessage(peerId, { key, mine: true, text, at: Date.now(), status: "sending" });
     } else {
       updateMessage(peerId, key, () => ({ status: "sending", error: undefined }));
     }
     try {
-      await api.sendMessage(peerId, text);
+      await api.sendMessage(peerId, text, key);
       updateMessage(peerId, key, () => ({ status: "sent" }));
     } catch (e) {
       updateMessage(peerId, key, () => ({ status: "failed", error: errorText(e) }));
@@ -244,6 +288,16 @@ export default function App() {
     else if (!m.file) send(peerId, m.text, m.key);
   };
 
+  const changeSaveHistory = async (peer: Peer, save: boolean) => {
+    await api.setSaveHistory(peer.id, peer.name, save);
+    setSaveHistory((s) => ({ ...s, [peer.id]: save }));
+  };
+
+  const rename = async (name: string) => {
+    await api.setName(name);
+    setMe((m) => m && { ...m, name: name.trim() });
+  };
+
   const changeVerified = async (peer: Peer, on: boolean) => {
     await api.setVerified(peer.id, peer.name, on);
     setVerified((v) => {
@@ -293,12 +347,17 @@ export default function App() {
         selected={selected}
         onSelect={select}
         onFind={() => setFinding(true)}
+        maxNameBytes={profile.maxNameBytes}
+        onRename={rename}
       />
       <ChatView
         peer={peer}
         messages={peer ? (chats[peer.id] ?? []) : []}
         maxBytes={profile.maxMessageBytes}
         verified={peer ? verified[peer.id] : undefined}
+        saveHistory={peer ? saveHistory[peer.id] : undefined}
+        historyLoadError={peer ? historyErrors[peer.id] : undefined}
+        onSetSaveHistory={(save) => (peer ? changeSaveHistory(peer, save) : Promise.resolve())}
         lookalike={peer ? lookalikeOf(peer, verified) : null}
         onSend={(text) => peer && send(peer.id, text)}
         onSendFiles={(files, caption) => peer && sendFiles(peer.id, files, caption)}

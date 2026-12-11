@@ -22,6 +22,8 @@ tokio = { version = "1.54.1", features = ["sync"] }
 libp2p = { version = "0.57.1", default-features = false }
 tauri-plugin-dialog = "~2.8"
 blake3 = "1.8.7"
+zeroize = "1.9.2"
+rand = "0.10.4"
 
 # Standalone on purpose: the app is not part of the root workspace, so the shared
 # Cargo.toml, CI and `cargo xtask check` stay as they are.

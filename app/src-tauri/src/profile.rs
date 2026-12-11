@@ -3,13 +3,19 @@
 //   P2P_PROFILE=bob p2p-desktop
 // A plain name goes under the app data folder; a path is used as it is.
 
+// The key and contacts live in the encrypted database (p2p_app::storage). Older versions kept
+// the key here in a plain file; load_identity only reads it, so unlock can move it into the
+// database, after which remove_legacy deletes it.
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use p2p_app::Identity;
-use p2p_app::networking::identity::KEY_LEN;
+use p2p_app::storage::DB_FILE;
 use tauri::{AppHandle, Manager};
+
+use crate::trust;
 
 const DEFAULT: &str = "default";
 const IDENTITY_FILE: &str = "identity.key";
@@ -40,7 +46,12 @@ impl Profile {
         }
     }
 
-    // None if this profile has never been started.
+    // False on first launch: the user then creates a passphrase instead of entering one.
+    pub fn exists(&self) -> bool {
+        self.dir.join(DB_FILE).exists()
+    }
+
+    // The key from an older version's key file; None if there is none.
     pub fn load_identity(&self) -> io::Result<Option<Identity>> {
         match fs::read(self.dir.join(IDENTITY_FILE)) {
             Ok(buf) => Identity::decode(&buf).map(Some).ok_or_else(|| {
@@ -54,29 +65,16 @@ impl Profile {
         }
     }
 
-    pub fn save_identity(&self, identity: &Identity) -> io::Result<()> {
-        let buf = encode(identity)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cannot save this key"))?;
-        // Write a temporary file first so a crash never leaves a half-written key behind.
-        let tmp = self.dir.join(format!("{IDENTITY_FILE}.tmp"));
-        write_private(&tmp, &buf)?;
-        fs::rename(&tmp, self.dir.join(IDENTITY_FILE))
+    // After a successful import. The key file holds the secret key in plain text.
+    pub fn remove_legacy(&self) -> io::Result<()> {
+        for file in [IDENTITY_FILE, trust::FILE] {
+            match fs::remove_file(self.dir.join(file)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
     }
-}
-
-// The inverse of the library's Identity::decode, which defines the key file layout:
-// public key, u8 username length, username, secret key.
-// TODO(crypto): replace with the crypto module's key storage once it is merged.
-fn encode(identity: &Identity) -> Option<Vec<u8>> {
-    let name = identity.username.as_deref().unwrap_or("").as_bytes();
-    let len = u8::try_from(name.len()).ok()?;
-    let pair = identity.keypair.clone().try_into_ed25519().ok()?;
-    let mut buf = Vec::with_capacity(2 * KEY_LEN + 1 + name.len());
-    buf.extend_from_slice(&pair.public().to_bytes());
-    buf.push(len);
-    buf.extend_from_slice(name);
-    buf.extend_from_slice(pair.secret().as_ref());
-    Some(buf)
 }
 
 fn profile_arg() -> Option<String> {
@@ -92,36 +90,33 @@ fn profile_arg() -> Option<String> {
     std::env::var("P2P_PROFILE").ok().filter(|v| !v.is_empty())
 }
 
-// The key file holds the secret key: readable by the owner only where the OS supports it.
-fn write_private(path: &Path, buf: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(buf)?;
-    file.sync_all()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libp2p::identity::Keypair;
+    use libp2p::identity::ed25519;
 
     #[test]
-    fn key_file_roundtrip() {
-        for username in [None, Some("alice".to_string())] {
-            let id = Identity {
-                keypair: Keypair::generate_ed25519(),
-                username: username.clone(),
-            };
-            let back = Identity::decode(&encode(&id).unwrap()).unwrap();
-            assert_eq!(back.username, username);
-            assert_eq!(back.keypair.public(), id.keypair.public());
-        }
+    fn reads_and_removes_old_key_file() {
+        let dir = std::env::temp_dir().join(format!("p2p-legacy-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let profile = Profile {
+            name: "t".into(),
+            dir: dir.clone(),
+        };
+        assert!(profile.load_identity().unwrap().is_none());
+
+        // Old layout: public key, u8 name length, name, secret key.
+        let pair = ed25519::Keypair::generate();
+        let mut key = pair.public().to_bytes().to_vec();
+        key.push(3);
+        key.extend_from_slice(b"bob");
+        key.extend_from_slice(pair.secret().as_ref());
+        fs::write(dir.join(IDENTITY_FILE), key).unwrap();
+        let loaded = profile.load_identity().unwrap().unwrap();
+        assert_eq!(loaded.username.as_deref(), Some("bob"));
+
+        profile.remove_legacy().unwrap();
+        assert!(profile.load_identity().unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

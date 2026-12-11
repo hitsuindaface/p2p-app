@@ -26,7 +26,8 @@ fn main() {
                 .data_directory(profile.dir.join("webview"))
                 .build()?;
             app.manage(AppState {
-                trust: trust::Trust::new(&profile.dir),
+                store: Mutex::new(None),
+                unlocking: Default::default(),
                 profile,
                 node: Mutex::new(None),
                 transfers: Mutex::default(),
@@ -35,7 +36,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_profile,
-            commands::start_node,
+            commands::unlock,
             commands::search,
             commands::send_message,
             commands::safety_number,
@@ -45,6 +46,11 @@ fn main() {
             commands::send_file,
             commands::accept_file,
             commands::decline_file,
+            commands::get_history_chats,
+            commands::get_history,
+            commands::get_save_history,
+            commands::set_save_history,
+            commands::set_name,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the app");

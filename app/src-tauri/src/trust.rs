@@ -1,4 +1,4 @@
-// Safety numbers and which contacts the user has verified.
+// Safety numbers.
 //
 // A PeerId is derived from the peer's public key, and every connection proves the peer holds
 // that key, so marking a PeerId as verified pins that key. Someone else claiming the same name
@@ -6,8 +6,9 @@
 //
 // The number itself comes from the crypto module (p2p_app::crypto::safety_number).
 //
-// TODO(storage): move to the contacts table's verified/verified_at columns once the app opens
-// the encrypted Store. Until then the records live next to the key file in the profile folder.
+// Which peers are verified is stored in the encrypted database (contacts.verified). Older
+// versions kept the records in verified.json next to the key file; Trust only reads that file,
+// so unlock can move the records into the database.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,7 +20,7 @@ use libp2p::identity::PublicKey;
 use p2p_app::crypto::safety_number::safety_number;
 use serde::{Deserialize, Serialize};
 
-const FILE: &str = "verified.json";
+pub const FILE: &str = "verified.json";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,27 +55,18 @@ impl Trust {
             Err(e) => Err(e),
         }
     }
-
-    pub fn set(&self, peer: &PeerId, record: Option<Verified>) -> io::Result<()> {
-        let mut all = self.load()?;
-        match record {
-            Some(r) => all.insert(peer.to_string(), r),
-            None => all.remove(&peer.to_string()),
-        };
-        let buf = serde_json::to_vec_pretty(&all).map_err(io::Error::other)?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, buf)?;
-        fs::rename(&tmp, &self.path)
-    }
 }
 
 // Ed25519 PeerIds carry the public key inline (identity multihash), so no lookup is needed.
 pub fn public_key(peer: &PeerId) -> Result<PublicKey, String> {
     let hash: &libp2p::multihash::Multihash<64> = peer.as_ref();
     if hash.code() != 0 {
-        return Err("this peer's key is not part of its id, so no safety number can be made".into());
+        return Err(
+            "this peer's key is not part of its id, so no safety number can be made".into(),
+        );
     }
-    PublicKey::try_decode_protobuf(hash.digest()).map_err(|_| "this peer id holds no valid key".into())
+    PublicKey::try_decode_protobuf(hash.digest())
+        .map_err(|_| "this peer id holds no valid key".into())
 }
 
 // The 60-digit number both sides see, as twelve groups of five.
@@ -107,16 +99,15 @@ mod tests {
     }
 
     #[test]
-    fn records_roundtrip() {
+    fn records_load() {
         let dir = std::env::temp_dir().join(format!("p2p-trust-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let t = Trust::new(&dir);
-        let p = Keypair::generate_ed25519().public().to_peer_id();
         assert!(t.load().unwrap().is_empty());
-        t.set(&p, Some(Verified { name: "alice".into(), verified_at: 1 })).unwrap();
-        assert_eq!(t.load().unwrap()[&p.to_string()].name, "alice");
-        t.set(&p, None).unwrap();
-        assert!(t.load().unwrap().is_empty());
+        fs::write(dir.join(FILE), r#"{"id":{"name":"alice","verifiedAt":1}}"#).unwrap();
+        assert_eq!(t.load().unwrap()["id"].name, "alice");
+        fs::write(dir.join(FILE), "{ truncated").unwrap();
+        assert!(t.load().is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }
