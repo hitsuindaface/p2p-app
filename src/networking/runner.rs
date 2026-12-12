@@ -10,15 +10,20 @@ use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId};
 use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::{ConnectionId, SwarmEvent};
-use libp2p::{Multiaddr, PeerId, Swarm, identify, mdns, ping};
+use libp2p::{Multiaddr, PeerId, Swarm, dcutr, identify, mdns, ping};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use crate::crypto::envelope::{Kind, Rejected};
+use crate::crypto::error::RejectReason;
+use crate::crypto::file;
+use crate::crypto::gate::{self, PeerStatus, Protocol as GateProtocol};
+use crate::crypto::identity::Identity as SigningKey;
 use crate::networking::identity::valid_username;
-use crate::networking::node::{Command, Event, Peer};
+use crate::networking::node::{Command, Event, Peer, Route};
 use crate::networking::protocol::{
-    CHUNK_SIZE, ChatRequest, ChatResponse, FileRequest, FileResponse, MAX_CAPTION, MAX_FILE_NAME,
-    decode_blob, encode_blob,
+    AckStatus, CHUNK_SIZE, ChatRequest, ChatResponse, FileOffer, FileRequest, FileResponse,
+    open_message, open_offer, seal_message, seal_offer,
 };
 use crate::networking::swarm::{Behaviour, BehaviourEvent, current_hour, provider_key};
 
@@ -31,6 +36,7 @@ const TRANSFER_STALL: Duration = Duration::from_secs(180);
 
 pub(super) fn spawn(
     swarm: Swarm<Behaviour>,
+    key: SigningKey,
     username: Option<String>,
     relays: Vec<Multiaddr>,
 ) -> (
@@ -41,6 +47,10 @@ pub(super) fn spawn(
     let (commands, commands_rx) = mpsc::unbounded_channel();
     let runner = Runner {
         swarm,
+        me: key.peer_id(),
+        key,
+        seen: HashSet::new(),
+        contacts: None,
         username,
         events,
         relays,
@@ -55,6 +65,7 @@ pub(super) fn spawn(
         offers: HashMap::new(),
         incoming: HashMap::new(),
         conns: HashMap::new(),
+        routes: HashMap::new(),
         dial_errors: HashMap::new(),
     };
     tokio::spawn(runner.run(commands_rx));
@@ -83,6 +94,14 @@ struct Search {
 // Owns the swarm and drives it; Node talks to it through commands.
 struct Runner {
     swarm: Swarm<Behaviour>,
+    // Signs outgoing envelopes; the same key the swarm authenticates with.
+    key: SigningKey,
+    me: PeerId,
+    // (sender, msg_id) pairs already accepted, for check 7. In memory only for now:
+    // lost on restart and never pruned until storage takes over (spec §11).
+    seen: HashSet<(PeerId, [u8; 16])>,
+    // The gate's contact list; None until the app sets one, which leaves the gate open.
+    contacts: Option<HashSet<PeerId>>,
     username: Option<String>,
     events: mpsc::UnboundedSender<Event>,
     relays: Vec<Multiaddr>,
@@ -99,7 +118,9 @@ struct Runner {
     // Sizes of files peers offered us, by sender and hash.
     incoming: HashMap<(PeerId, [u8; 32]), u64>,
     // Open connections per peer, with whether each goes through a relay.
-    conns: HashMap<PeerId, Vec<(ConnectionId, bool)>>,
+    conns: HashMap<PeerId, Vec<(ConnectionId, Route)>>,
+    // The route last reported per peer.
+    routes: HashMap<PeerId, Route>,
     // Last reason a dial to a peer failed; request_response only reports "failed to dial".
     dial_errors: HashMap<PeerId, String>,
 }
@@ -160,6 +181,7 @@ impl Runner {
 
     fn command(&mut self, cmd: Command) {
         match cmd {
+            Command::SetContacts(contacts) => self.contacts = Some(contacts),
             Command::Search => {
                 let kad = &mut self.swarm.behaviour_mut().kad;
                 if let Some(old) = self.search.take() {
@@ -182,8 +204,8 @@ impl Runner {
                 self.found(lan);
             }
             Command::Send { to, data, reply } => {
-                // TODO(crypto): encrypt blob here.
-                let blob = match encode_blob(&data) {
+                // Noise encrypts the connection; the envelope adds proof of authorship.
+                let blob = match seal_message(&self.key, &to, &data) {
                     Ok(b) => b,
                     Err(e) => return drop(reply.send(Err(e))),
                 };
@@ -217,12 +239,22 @@ impl Runner {
                 };
                 self.offers.insert((to, hash), offer);
                 self.add_relay_addresses(to);
-                let request = FileRequest::Offer {
-                    username: self.username.clone(),
+                let offer = FileOffer {
                     hash,
                     name,
                     size,
                     caption,
+                };
+                let envelope = match seal_offer(&self.key, &to, &offer) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        self.offers.remove(&(to, hash));
+                        return drop(reply.send(Err(e)));
+                    }
+                };
+                let request = FileRequest::Offer {
+                    username: self.username.clone(),
+                    envelope,
                 };
                 let id = self.swarm.behaviour_mut().file.send_request(&to, request);
                 self.file_sends.insert(id, (to, reply));
@@ -260,10 +292,34 @@ impl Runner {
         let Some(conns) = self.conns.get(peer) else {
             return;
         };
-        if conns.contains(&(*connection_id, false)) {
-            for (id, _) in conns.iter().filter(|(_, relayed)| *relayed) {
+        if conns
+            .iter()
+            .any(|(id, route)| id == connection_id && *route != Route::Relay)
+        {
+            for (id, _) in conns.iter().filter(|(_, route)| *route == Route::Relay) {
                 self.swarm.close_connection(*id);
             }
+        }
+    }
+
+    fn route_used<Req, Res>(&mut self, event: &request_response::Event<Req, Res>) {
+        let request_response::Event::Message {
+            peer,
+            connection_id,
+            ..
+        } = event
+        else {
+            return;
+        };
+        let route = self
+            .conns
+            .get(peer)
+            .and_then(|c| c.iter().find(|(id, _)| id == connection_id))
+            .map(|(_, route)| *route);
+        if let Some(route) = route
+            && self.routes.insert(*peer, route) != Some(route)
+        {
+            let _ = self.events.send(Event::Route { peer: *peer, route });
         }
     }
 
@@ -286,11 +342,17 @@ impl Runner {
                 endpoint,
                 ..
             } => {
-                let relayed = endpoint.is_relayed();
+                let route = if endpoint.is_relayed() {
+                    Route::Relay
+                } else if is_public(endpoint.get_remote_address()) {
+                    Route::Direct
+                } else {
+                    Route::Lan
+                };
                 self.conns
                     .entry(peer_id)
                     .or_default()
-                    .push((connection_id, relayed));
+                    .push((connection_id, route));
                 if let Some(addr) = self.relay_dials.remove(&connection_id) {
                     let circuit = addr
                         .clone()
@@ -360,6 +422,7 @@ impl Runner {
                 }
                 if num_established == 0 {
                     self.conns.remove(&peer_id);
+                    self.routes.remove(&peer_id);
                     self.relays_up.remove(&peer_id);
                 }
             }
@@ -420,11 +483,25 @@ impl Runner {
             })) if !matches!(e, ping::Failure::Unsupported) => {
                 self.swarm.close_connection(connection);
             }
+            SwarmEvent::Behaviour(BehaviourEvent::Dcutr(dcutr::Event {
+                remote_peer_id,
+                result: Ok(connection),
+            })) => {
+                if let Some(c) = self.conns.get_mut(&remote_peer_id) {
+                    for (id, route) in c.iter_mut() {
+                        if *id == connection && *route == Route::Direct {
+                            *route = Route::HolePunched;
+                        }
+                    }
+                }
+            }
             SwarmEvent::Behaviour(BehaviourEvent::Chat(event)) => {
+                self.route_used(&event);
                 self.direct_works(&event);
                 self.chat_event(event)
             }
             SwarmEvent::Behaviour(BehaviourEvent::File(event)) => {
+                self.route_used(&event);
                 self.direct_works(&event);
                 self.file_event(event)
             }
@@ -467,13 +544,34 @@ impl Runner {
                 request_response::Message::Request {
                     request, channel, ..
                 } => {
+                    // `peer` is the PeerId Noise authenticated for this connection.
+                    let (status, msg_id, payload) = if !self.allowed(&peer, GateProtocol::Chat) {
+                        (AckStatus::Rejected, None, None)
+                    } else {
+                        match open_message(&request.blob, &peer, &self.me, &mut self.seen) {
+                            Ok(p) => (AckStatus::Delivered, Some(p.msg_id), Some(p)),
+                            // The sender retried after losing our Ack: confirm, don't show twice.
+                            Err(Rejected {
+                                reason: RejectReason::Replay,
+                                msg_id,
+                            }) => (AckStatus::Delivered, msg_id, None),
+                            Err(r) => {
+                                // Log the check that failed, never the content (T11).
+                                eprintln!(
+                                    "[node] message from {peer} rejected at check {}",
+                                    r.reason
+                                );
+                                (AckStatus::Rejected, r.msg_id, None)
+                            }
+                        }
+                    };
                     let _ = self
                         .swarm
                         .behaviour_mut()
                         .chat
-                        .send_response(channel, ChatResponse);
-                    // TODO(crypto): decrypt blob here.
-                    let Ok(data) = decode_blob(&request.blob) else {
+                        .send_response(channel, ChatResponse { msg_id, status });
+                    // File offers and receipts are not handled yet.
+                    let Some(payload) = payload.filter(|p| p.kind == Kind::Text) else {
                         return;
                     };
                     let username = Some(request.username).filter(valid_username).flatten();
@@ -487,13 +585,22 @@ impl Runner {
                     };
                     let _ = self.events.send(Event::Message {
                         from,
-                        data: data.to_vec(),
+                        data: payload.body,
                     });
                 }
-                request_response::Message::Response { request_id, .. } => {
+                request_response::Message::Response {
+                    request_id,
+                    response,
+                } => {
                     self.dial_errors.remove(&peer);
                     if let Some((_, reply)) = self.sends.remove(&request_id) {
-                        let _ = reply.send(Ok(()));
+                        let result = match response.status {
+                            AckStatus::Delivered => Ok(()),
+                            AckStatus::Rejected => {
+                                Err(io::Error::other("the peer rejected the message"))
+                            }
+                        };
+                        let _ = reply.send(result);
                     }
                 }
             },
@@ -522,7 +629,7 @@ impl Runner {
         let Some(data) = offer.chunks.get(index as usize).and_then(|p| {
             read_chunk(&offer.path, index)
                 .ok()
-                .filter(|d| blake3::hash(d).as_bytes() == p)
+                .filter(|d| file::chunk_hash(d) == *p)
         }) else {
             return FileResponse::Refused;
         };
@@ -551,69 +658,100 @@ impl Runner {
         }
     }
 
+    // Spec §3: with a contact list set, only contacts may use chat and file; everyone else,
+    // including blocked peers, gets nothing. Refusals are logged without content (T11).
+    fn allowed(&self, peer: &PeerId, protocol: GateProtocol) -> bool {
+        let status = match &self.contacts {
+            None => PeerStatus::Trusted,
+            Some(c) if c.contains(peer) => PeerStatus::Trusted,
+            Some(_) => PeerStatus::Unknown,
+        };
+        let ok = gate::is_allowed(status, protocol);
+        if !ok {
+            eprintln!("[node] {protocol:?} request from {peer} refused: not a contact");
+        }
+        ok
+    }
+
     fn file_event(&mut self, event: request_response::Event<FileRequest, FileResponse>) {
         match event {
             request_response::Event::Message { peer, message, .. } => match message {
                 request_response::Message::Request {
                     request, channel, ..
                 } => {
-                    let response = match request {
-                        FileRequest::Offer {
-                            username,
-                            hash,
-                            name,
-                            size,
-                            caption,
-                        } => {
-                            if name.len() > MAX_FILE_NAME || caption.len() > MAX_CAPTION {
-                                FileResponse::Refused
-                            } else {
-                                let name = safe_file_name(&name);
-                                self.incoming.insert((peer, hash), size);
-                                let username = Some(username).filter(valid_username).flatten();
-                                if let Some(name) = &username {
-                                    self.names.insert(peer, name.clone());
+                    let response = if !self.allowed(&peer, GateProtocol::File) {
+                        FileResponse::Refused
+                    } else {
+                        match request {
+                            FileRequest::Offer { username, envelope } => {
+                                match open_offer(&envelope, &peer, &self.me, &mut self.seen) {
+                                    Err(r) => {
+                                        // Log the check that failed, never the content (T11).
+                                        eprintln!(
+                                            "[node] file offer from {peer} rejected at check {}",
+                                            r.reason
+                                        );
+                                        FileResponse::Refused
+                                    }
+                                    Ok(FileOffer {
+                                        hash,
+                                        name,
+                                        size,
+                                        caption,
+                                    }) => {
+                                        let name = safe_file_name(&name);
+                                        self.incoming.insert((peer, hash), size);
+                                        let username =
+                                            Some(username).filter(valid_username).flatten();
+                                        if let Some(name) = &username {
+                                            self.names.insert(peer, name.clone());
+                                        }
+                                        let from = Peer {
+                                            id: peer,
+                                            username,
+                                            lan: self.lan.contains(&peer),
+                                        };
+                                        let _ = self.events.send(Event::FileOffer {
+                                            from,
+                                            hash,
+                                            name,
+                                            size,
+                                            caption,
+                                        });
+                                        FileResponse::Ok
+                                    }
                                 }
-                                let from = Peer {
-                                    id: peer,
-                                    username,
-                                    lan: self.lan.contains(&peer),
-                                };
-                                let _ = self.events.send(Event::FileOffer {
-                                    from,
-                                    hash,
-                                    name,
-                                    size,
-                                    caption,
-                                });
+                            }
+                            FileRequest::Chunks { hash } => {
+                                match self.offers.get_mut(&(peer, hash)) {
+                                    Some(offer) => {
+                                        offer.last_fetch = Some(Instant::now());
+                                        FileResponse::Chunks(offer.chunks.concat())
+                                    }
+                                    None => FileResponse::Refused,
+                                }
+                            }
+                            FileRequest::Chunk { hash, index } => {
+                                self.serve_chunk(peer, hash, index)
+                            }
+                            FileRequest::Decline { hash } => {
+                                if let Some(done) =
+                                    self.offers.remove(&(peer, hash)).and_then(|o| o.done)
+                                {
+                                    let _ = done.send(Err(io::Error::other("declined")));
+                                }
                                 FileResponse::Ok
                             }
-                        }
-                        FileRequest::Chunks { hash } => match self.offers.get_mut(&(peer, hash)) {
-                            Some(offer) => {
-                                offer.last_fetch = Some(Instant::now());
-                                FileResponse::Chunks(offer.chunks.concat())
+                            FileRequest::Done { hash } => {
+                                if let Some(done) = self
+                                    .offers
+                                    .get_mut(&(peer, hash))
+                                    .and_then(|o| o.done.take())
+                                {
+                                    let _ = done.send(Ok(()));
+                                }
+                                FileResponse::Ok
                             }
-                            None => FileResponse::Refused,
-                        },
-                        FileRequest::Chunk { hash, index } => self.serve_chunk(peer, hash, index),
-                        FileRequest::Decline { hash } => {
-                            if let Some(done) =
-                                self.offers.remove(&(peer, hash)).and_then(|o| o.done)
-                            {
-                                let _ = done.send(Err(io::Error::other("declined")));
-                            }
-                            FileResponse::Ok
-                        }
-                        FileRequest::Done { hash } => {
-                            if let Some(done) = self
-                                .offers
-                                .get_mut(&(peer, hash))
-                                .and_then(|o| o.done.take())
-                            {
-                                let _ = done.send(Ok(()));
-                            }
-                            FileResponse::Ok
                         }
                     };
                     let _ = self

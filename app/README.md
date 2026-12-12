@@ -5,7 +5,8 @@ the Rust side (Tauri) in `src-tauri/`.
 
 ## Run it
 
-Needs everything from the root README (`cargo xtask setup`) plus Node.js 20 or newer.
+Needs everything from the root README (`cargo xtask setup`) plus Node.js 22.12 or newer
+(20.19 or a newer 20.x also works; Vite needs it).
 
 ```bash
 cd app

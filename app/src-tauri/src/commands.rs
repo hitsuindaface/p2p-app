@@ -20,7 +20,7 @@ use libp2p::PeerId;
 use libp2p::identity::Keypair;
 use p2p_app::networking::identity::MAX_USERNAME;
 use p2p_app::networking::protocol::MAX_PAYLOAD;
-use p2p_app::{Config, Event, Identity, Node, Peer};
+use p2p_app::{Config, Event, Identity, Node, Peer, Route};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -91,6 +91,13 @@ pub struct FileProgressDto {
     transfer_id: String,
     sent: u64,
     total: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteDto {
+    peer_id: String,
+    route: &'static str,
 }
 
 #[derive(Serialize)]
@@ -210,6 +217,18 @@ pub async fn start_node(
                         },
                     )
                 }
+                Event::Route { peer, route } => app.emit(
+                    "peer-route",
+                    RouteDto {
+                        peer_id: peer.to_string(),
+                        route: match route {
+                            Route::Relay => "relay",
+                            Route::HolePunched => "holePunched",
+                            Route::Lan => "lan",
+                            Route::Direct => "direct",
+                        },
+                    },
+                ),
                 Event::Message { from, data } => app.emit(
                     "message",
                     MessageDto {

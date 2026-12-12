@@ -184,6 +184,7 @@ fn print_event(ev: Event, peers: &Mutex<Vec<Peer>>) {
             clean(&name)
         ),
         Event::FileProgress { .. } => {}
+        Event::Route { peer, route } => println!("route to {peer}: {route:?}"),
         Event::Message { from, data } => {
             println!(
                 "{}: {}",

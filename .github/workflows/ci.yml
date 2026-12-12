@@ -1,5 +1,5 @@
 # Runs the same checks everyone runs locally with `cargo xtask check`
-# (format, lint, test) on Windows, Linux and macOS.
+# (format, lint, test, and the desktop app in app/) on Windows, Linux and macOS.
 #
 # Runs on every pull request and every push to main. Free for public repos.
 # Make the three "check" jobs required in the branch rule for main, so a
@@ -33,7 +33,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60      # the desktop app adds a second Cargo build (Tauri)
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -47,6 +47,14 @@ jobs:
       # system is slow (OpenSSL and Tauri compile from source); later runs are fast.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # Node for the desktop app's frontend in app/. Vite needs 20.19+ or 22.12+.
+      # npm's download cache is kept between runs, keyed on app/package-lock.json.
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
       # Installs what .dependencies lists, which also tests that the list is complete.
       # Windows skips this: GitHub's Windows machines already have Visual Studio,
       # Perl and WebView2, and winget is not reliably available there.
@@ -54,5 +62,5 @@ jobs:
         if: runner.os != 'Windows'
         run: cargo xtask setup
 
-      - name: Format, lint, test
+      - name: Format, lint, test, desktop app
         run: cargo xtask check
