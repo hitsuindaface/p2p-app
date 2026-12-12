@@ -5,4 +5,4 @@ mod runner;
 mod swarm;
 
 pub use identity::Identity;
-pub use node::{Config, Event, Node, Peer, default_relays};
+pub use node::{Config, Event, Node, Peer, Route, default_relays};
