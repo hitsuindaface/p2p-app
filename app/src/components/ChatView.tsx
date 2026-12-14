@@ -7,6 +7,7 @@ import {
   type FileOffer,
   type OutgoingFile,
   type Peer,
+  type Route,
   type VerifiedRecord,
 } from "../api";
 import { Avatar } from "./Avatar";
@@ -40,6 +41,8 @@ interface Props {
   messages: ChatMessage[];
   maxBytes: number;
   verified: VerifiedRecord | undefined;
+  // How data with this peer last travelled; unknown until something was sent or received.
+  route: Route | undefined;
   // Name of a verified contact this peer shares a name with.
   lookalike: string | null;
   onSend(text: string): void;
@@ -52,12 +55,20 @@ interface Props {
   onFind(): void;
 }
 
+const ROUTE_LABEL: Record<Route, string> = {
+  relay: "Via relay",
+  holePunched: "Hole punched",
+  lan: "LAN",
+  direct: "Direct",
+};
+
 export function ChatView(props: Props) {
   const {
     peer,
     messages,
     maxBytes,
     verified,
+    route,
     lookalike,
     onSend,
     onSendFiles,
@@ -170,7 +181,13 @@ export function ChatView(props: Props) {
         <button className="ghost small" onClick={onShowSafety} title="Compare safety numbers">
           Safety number
         </button>
-        <span className={`badge ${peer.lan ? "lan" : "net"}`}>{peer.lan ? "LAN" : "Internet"}</span>
+        {route ? (
+          <span className={`badge ${route === "lan" ? "lan" : "net"}`} title="How messages and files travel">
+            {ROUTE_LABEL[route]}
+          </span>
+        ) : (
+          <span className={`badge ${peer.lan ? "lan" : "net"}`}>{peer.lan ? "LAN" : "Internet"}</span>
+        )}
       </header>
 
       {lookalike ? (

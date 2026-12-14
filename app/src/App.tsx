@@ -7,6 +7,7 @@ import {
   type OutgoingFile,
   type Peer,
   type Profile,
+  type Route,
   type VerifiedRecord,
 } from "./api";
 import { Onboarding } from "./components/Onboarding";
@@ -38,6 +39,7 @@ export default function App() {
   const [unread, setUnread] = useState<Record<string, number>>({});
   const [selected, setSelected] = useState<string | null>(null);
   const [verified, setVerified] = useState<Record<string, VerifiedRecord>>({});
+  const [routes, setRoutes] = useState<Record<string, Route>>({});
   const [finding, setFinding] = useState(false);
   const [safety, setSafety] = useState<{ peerId: string; firstContact: boolean } | null>(null);
 
@@ -128,6 +130,7 @@ export default function App() {
             m.file ? { file: { ...m.file, sent: Math.max(m.file.sent, p.sent) } } : {},
           );
         },
+        route: (r) => setRoutes((x) => ({ ...x, [r.peerId]: r.route })),
       }),
     [upsertPeer, addMessage, updateMessage],
   );
@@ -299,6 +302,7 @@ export default function App() {
         messages={peer ? (chats[peer.id] ?? []) : []}
         maxBytes={profile.maxMessageBytes}
         verified={peer ? verified[peer.id] : undefined}
+        route={peer ? routes[peer.id] : undefined}
         lookalike={peer ? lookalikeOf(peer, verified) : null}
         onSend={(text) => peer && send(peer.id, text)}
         onSendFiles={(files, caption) => peer && sendFiles(peer.id, files, caption)}

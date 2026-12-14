@@ -59,6 +59,16 @@ impl Peer {
     }
 }
 
+// How data with a peer travels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    Relay,
+    HolePunched,
+    Lan,
+    // Straight to a public address, without hole punching.
+    Direct,
+}
+
 #[derive(Clone, Debug)]
 pub enum Event {
     Message {
@@ -79,6 +89,11 @@ pub enum Event {
         hash: [u8; 32],
         sent: u64,
         total: u64,
+    },
+    // Data with `peer` now travels this way: sent once per change.
+    Route {
+        peer: PeerId,
+        route: Route,
     },
     // A peer found by the current search: LAN peers come first, DHT peers as they arrive.
     PeerFound(Peer),
