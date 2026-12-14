@@ -1,0 +1,239 @@
+# Builds the desktop app's installers and the terminal app on Windows, macOS and Linux.
+#
+# Push a tag like v0.1.0 or v0.1.0-rc.1 to make a DRAFT release with every file
+# and SHA256SUMS.txt. Check the draft on the Releases page, then publish it.
+# The tag without its "v" (and without a suffix such as -rc.1) must equal
+# "version" in app/src-tauri/tauri.conf.json.
+#
+# "Run workflow" in the Actions tab builds the same files and keeps them as
+# workflow artifacts on the run's page, without making a release.
+#
+# The builds are not code-signed. docs/install.md tells users how to open them.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:        # adds a "Run workflow" button in the Actions tab
+
+# Two pushes of the same tag never build at the same time; the second waits.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# Only the release job below can write, and it runs no code from the repo.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash             # also on Windows (Git Bash), so every step is the same script
+
+jobs:
+  version:
+    name: check version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Tag matches tauri.conf.json
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(jq -r .version app/src-tauri/tauri.conf.json)
+          echo "App version in app/src-tauri/tauri.conf.json: $version"
+          if [ "$REF_TYPE" != tag ]; then
+            echo "Not started by a tag ($REF_NAME): nothing to compare."
+            exit 0
+          fi
+          tag=${REF_NAME#v}
+          base=${tag%%[-+]*}      # v0.1.0-rc.1 -> 0.1.0
+          if [ "$base" != "$version" ]; then
+            echo "::error file=app/src-tauri/tauri.conf.json::Tag $REF_NAME does not match version $version in app/src-tauri/tauri.conf.json. Either push tag v$version (optionally with a suffix like v$version-rc.1), or change \"version\" in app/src-tauri/tauri.conf.json, app/src-tauri/Cargo.toml and Cargo.toml to $base first. Delete the wrong tag with: git push origin :refs/tags/$REF_NAME"
+            exit 1
+          fi
+          echo "Tag $REF_NAME matches version $version."
+
+  build:
+    name: build (${{ matrix.name }})
+    needs: version
+    strategy:
+      fail-fast: false      # a failure on one system does not stop the others
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            bundles: nsis,msi
+          - name: macos-universal       # one .dmg for Apple silicon and Intel Macs
+            os: macos-latest
+            bundles: app,dmg
+            target: universal-apple-darwin
+          - name: linux-x64
+            os: ubuntu-22.04            # older glibc than ubuntu-latest, so the files run on more systems
+            bundles: deb,appimage
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90     # the first build on each system compiles OpenSSL, SQLCipher and Tauri
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # Same as ci.yml: the newest stable Rust.
+      - name: Update Rust
+        run: rustup update stable --no-self-update && rustup default stable
+
+      # A universal macOS build compiles for both kinds of Mac and joins the results.
+      - name: Add Mac targets
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      # Keeps compiled dependencies between runs, for the terminal app (root
+      # workspace) and the desktop app (its own workspace in app/src-tauri).
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.name }}
+          workspaces: |
+            . -> target
+            app/src-tauri -> target
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      # System packages from .dependencies, like ci.yml. Windows already has what it needs.
+      - name: Install dependencies
+        if: runner.os != 'Windows'
+        run: cargo xtask setup
+
+      - name: Install the frontend's packages
+        working-directory: app
+        run: npm ci
+
+      - name: Build the desktop app
+        working-directory: app
+        env:
+          BUNDLES: ${{ matrix.bundles }}
+          TARGET: ${{ matrix.target }}
+        run: npm run tauri build -- --bundles "$BUNDLES" ${TARGET:+--target "$TARGET"}
+
+      - name: Build the terminal app
+        if: runner.os != 'macOS'
+        run: cargo build --release --locked -p p2p-app --bin p2p-app
+
+      - name: Build the terminal app (both kinds of Mac)
+        if: runner.os == 'macOS'
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p p2p-app --bin p2p-app --target "$t"
+          done
+          mkdir -p target/universal
+          lipo -create -output target/universal/p2p-app \
+            target/aarch64-apple-darwin/release/p2p-app \
+            target/x86_64-apple-darwin/release/p2p-app
+
+      - name: Collect the files
+        env:
+          NAME: ${{ matrix.name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir dist
+          bundle="app/src-tauri/target/${TARGET:+$TARGET/}release/bundle"
+          find "$bundle" -maxdepth 2 -type f \
+            \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' \) \
+            -exec cp {} dist/ \;
+          case "$RUNNER_OS" in
+            Windows) cp target/release/p2p-app.exe "dist/p2p-app-cli-$NAME.exe" ;;
+            macOS)   cp target/universal/p2p-app "dist/p2p-app-cli-$NAME" ;;
+            *)       cp target/release/p2p-app "dist/p2p-app-cli-$NAME" ;;
+          esac
+          ls -l dist
+          # The installers plus the terminal app: at least two files.
+          [ "$(ls dist | wc -l)" -ge 2 ] || { echo "::error::No installers found in $bundle"; exit 1; }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: p2p-app-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: draft release
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write       # create the release and upload its files
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: p2p-app-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          cat SHA256SUMS.txt
+
+      - name: Create or update the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          one() { local f=("$@"); [ ${#f[@]} -gt 0 ] && basename "${f[0]}" || echo "(missing)"; }
+          exe=$(one dist/*-setup.exe)
+          msi=$(one dist/*.msi)
+          dmg=$(one dist/*.dmg)
+          deb=$(one dist/*.deb)
+          appimage=$(one dist/*.AppImage)
+          install="https://github.com/$GH_REPO/blob/$TAG/docs/install.md"
+
+          cat > notes.md <<EOF
+          Test build of the p2p-app desktop app. Step-by-step instructions: [docs/install.md]($install).
+
+          ## Which file do I need?
+
+          | System | File |
+          | --- | --- |
+          | Windows 10 and 11 | \`$exe\` (or \`$msi\`, the same app as an MSI package) |
+          | macOS, Apple silicon and Intel | \`$dmg\` |
+          | Ubuntu, Debian, Linux Mint | \`$deb\` |
+          | Other Linux (64-bit) | \`$appimage\` |
+
+          \`p2p-app-cli-*\` is the terminal version, used for the team's lab tests. Test users do not need it.
+          \`SHA256SUMS.txt\` lets you check that a download is complete: \`sha256sum -c SHA256SUMS.txt --ignore-missing\`.
+
+          ## Install notes
+
+          These builds are not code-signed, so your system warns you the first time you open them.
+
+          - **Windows:** "Windows protected your PC" (SmartScreen). Click **More info**, then **Run anyway**.
+          - **macOS:** "cannot be opened because the developer cannot be verified". Drag the app to Applications, then right-click it, choose **Open** and confirm. On macOS 15 and newer, click **Open Anyway** in System Settings → Privacy & Security instead. If macOS says the app is damaged, run \`xattr -dr com.apple.quarantine /Applications/p2p-app.app\` in Terminal.
+          - **Linux:** \`sudo apt install ./$deb\`, or for the AppImage: \`chmod +x $appimage\` and run it.
+
+          To find each other, both computers must be on the same network, and that network must allow multicast (most home networks do; some school and guest Wi-Fi does not). Otherwise both need to be online for the internet mode.
+          EOF
+
+          flags=()
+          [[ $TAG == *-* ]] && flags+=(--prerelease)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "A release for $TAG exists: replacing its files and notes."
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes-file notes.md "${flags[@]}"
+          else
+            gh release create "$TAG" dist/* --draft --verify-tag \
+              --title "p2p-app $TAG" --notes-file notes.md "${flags[@]}"
+          fi
