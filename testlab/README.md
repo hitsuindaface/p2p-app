@@ -25,6 +25,8 @@ speed and add delay on purpose.
 | `c2.py` | Measures success criterion C2: file speed against `iperf3`, the hash, and resume after a crash |
 | `leak.py` | Leak test for T1 and T11: canaries in the packet capture, the logs and the files on disk |
 | `labkit.py` | Shared code for the Python scripts: drives the chat in a container and times its output |
+| `c1_laptop.py` | C1 on real laptops: the same measurement as `c1.py`, run on your own machine against a peer on the same Wi-Fi (protocol in `docs/results/c1-laptops.md`) |
+| `sus.py` | Scores the user test: SUS per person, the mean, and the 3-minute task rule (protocol in `docs/user-test.md`) |
 | `results/` | Logs from the last run. Not in git. |
 
 ## Run the smoke test
@@ -118,7 +120,8 @@ Actions tab, and all files are in the `testlab-results` artifact.
 ### Limits
 
 - The lab network is a Docker bridge on one machine, not real Wi-Fi. The real
-  numbers for C1 come from the test on three laptops.
+  numbers for C1 come from the test on three laptops: `python3 testlab/c1_laptop.py
+  --label <name>` on each, as described in `docs/results/c1-laptops.md`.
 - Latency is measured on alice's clock only. It includes the time Docker takes
   to pass text into and out of the container.
 - Discovery is only measured one way: alice finding bob.
