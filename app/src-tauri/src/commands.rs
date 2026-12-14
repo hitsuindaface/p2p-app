@@ -76,6 +76,7 @@ impl AppState {
             // The node does not hand over the signed envelope yet.
             envelope: Vec::new(),
         };
+        // Only contacts have a history setting; messages with anyone else are never saved.
         let saved = self.with_store(|s| match s.save(&msg, direction) {
             Err(StorageError::UnknownContact) => Ok(None),
             other => other,
@@ -150,11 +151,9 @@ pub struct ProfileDto {
     profile: String,
     // False on first launch: the UI asks for a name and a new passphrase instead of the old one.
     exists: bool,
-    // First launch after an older version: its key is moved into the database, so the user
-    // keeps their PeerId. legacy_name pre-fills the name field.
-    has_legacy_identity: bool,
-    legacy_name: Option<String>,
-    min_passphrase_chars: usize,
+    // On first launch after an older version that kept the key in a plain file: the name from
+    // that file, to fill in the name field. The key itself is moved into the database.
+    saved_name: Option<String>,
     // Set when the node is already running (for example after a page reload).
     me: Option<PeerDto>,
     max_name_bytes: usize,
@@ -165,17 +164,19 @@ pub struct ProfileDto {
 pub async fn get_profile(state: State<'_, AppState>) -> Result<ProfileDto, String> {
     let me = state.node().ok().map(|n| PeerDto::from(n.me()));
     let exists = state.profile.exists();
-    let legacy = if exists {
+    let saved_name = if exists {
         None
     } else {
-        state.profile.load_identity().map_err(|e| e.to_string())?
+        state
+            .profile
+            .load_identity()
+            .map_err(|e| e.to_string())?
+            .and_then(|id| id.username)
     };
     Ok(ProfileDto {
         profile: state.profile.name.clone(),
         exists,
-        has_legacy_identity: legacy.is_some(),
-        legacy_name: legacy.and_then(|id| id.username),
-        min_passphrase_chars: MIN_PASSPHRASE_CHARS,
+        saved_name,
         me,
         max_name_bytes: MAX_USERNAME,
         max_message_bytes: MAX_PAYLOAD,
@@ -323,42 +324,60 @@ fn create_identity(state: &AppState, name: &str) -> Result<StoredIdentity, Strin
     })
 }
 
-// Moves the verified list an older version left in a plain file into the database, then deletes
-// the old files. Runs on every unlock, so an import that was cut short is finished next time.
-// Best effort: problems are logged and never block unlocking.
+// Moves what an older version kept in plain files into the database, and deletes each file only
+// once everything in it is safely stored. Runs on every unlock, so a move that was cut short or
+// failed is finished next time. Best effort: problems are logged and never block unlocking.
 fn finish_legacy_import(state: &AppState, me: &StoredIdentity) {
-    let old_key = match state.profile.load_identity() {
-        Ok(key) => key,
-        Err(e) => return eprintln!("[app] could not read the old key file: {e}"),
-    };
-    // Losing the verified list is not worth refusing to start over, so a bad file counts as empty.
-    let verified = Trust::new(&state.profile.dir).load().unwrap_or_else(|e| {
-        eprintln!("[app] could not read the old verified list: {e}");
-        Default::default()
-    });
-    if old_key.is_none() && verified.is_empty() {
-        return;
-    }
-    // Never delete a secret key that is not the one in use.
-    if let Some(old) = &old_key
-        && old.keypair.public().to_peer_id() != me.identity.peer_id()
-    {
-        return eprintln!("[app] the old key file holds a different key; it was left in place");
-    }
-    for (id, v) in &verified {
-        let imported = parse_peer(id).and_then(|peer| {
-            let key = trust::public_key(&peer)?;
-            state.with_store(|s| {
-                s.upsert_contact(&key, &v.name)?;
-                s.set_verified(&peer, Some(v.verified_at as i64))
-            })
-        });
-        if let Err(e) = imported {
-            eprintln!("[app] could not import a verified contact: {e}");
+    match state.profile.load_identity() {
+        Ok(None) => {}
+        // The database identity was made from this key, so the plain copy can go.
+        Ok(Some(old)) if old.keypair.public().to_peer_id() == me.identity.peer_id() => {
+            if let Err(e) = state.profile.remove_legacy_key() {
+                eprintln!("[app] could not delete the old key file: {e}");
+            }
+        }
+        // Never delete a secret key that is not the one in use. The verified list belongs with
+        // that key, so it stays too.
+        Ok(Some(_)) => {
+            return eprintln!("[app] the old key file holds a different key; it was left in place");
+        }
+        Err(e) => {
+            return eprintln!("[app] could not read the old key file; it was left in place: {e}");
         }
     }
-    if let Err(e) = state.profile.remove_legacy() {
-        eprintln!("[app] could not delete the old key file: {e}");
+
+    let verified = match Trust::new(&state.profile.dir).load() {
+        Ok(v) => v,
+        Err(e) => {
+            return eprintln!(
+                "[app] could not read the old verified list; it was left in place: {e}"
+            );
+        }
+    };
+    let mut all_stored = true;
+    for (id, v) in &verified {
+        // An entry without a usable key can never be imported, so keeping the file for it
+        // would not help.
+        let Ok(key) = parse_peer(id).and_then(|peer| trust::public_key(&peer)) else {
+            eprintln!("[app] skipped a verified contact with an unusable peer id");
+            continue;
+        };
+        let peer = key.to_peer_id();
+        let stored = state.with_store(|s| {
+            // Already moved by an earlier unlock, or changed by the user since: theirs wins.
+            if s.contact(&peer)?.is_some() {
+                return Ok(());
+            }
+            s.add_contact(&key, &v.name)?;
+            s.set_verified(&peer, Some(v.verified_at as i64))
+        });
+        if let Err(e) = stored {
+            eprintln!("[app] could not import a verified contact: {e}");
+            all_stored = false;
+        }
+    }
+    if all_stored && let Err(e) = state.profile.remove_legacy_verified() {
+        eprintln!("[app] could not delete the old verified list: {e}");
     }
 }
 
@@ -376,15 +395,19 @@ pub async fn search(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 // Resolves once the peer has confirmed it got the message. `msg_id` (32 hex digits) names the
-// message in the history: a retry passes the same one, so it updates the saved copy.
+// message in the history: a retry passes the same one, so it updates the saved copy. Without it
+// a new id is made, so a retry is saved as a new message.
 #[tauri::command]
 pub async fn send_message(
     state: State<'_, AppState>,
     peer_id: String,
     text: String,
-    msg_id: String,
+    msg_id: Option<String>,
 ) -> Result<(), String> {
-    let msg_id = parse_msg_id(&msg_id)?;
+    let msg_id = match msg_id {
+        Some(hex) => parse_msg_id(&hex)?,
+        None => rand::random(),
+    };
     let node = state.node()?;
     let to: PeerId = peer_id.parse().map_err(|_| "not a valid peer id")?;
     if text.trim().is_empty() {
@@ -514,7 +537,8 @@ pub async fn get_history(
     })
 }
 
-// None: the user has not been asked yet.
+// None: the user has not been asked yet, or the peer is not a contact (then history cannot be
+// saved; set_save_history says so).
 #[tauri::command]
 pub async fn get_save_history(
     state: State<'_, AppState>,
@@ -527,25 +551,29 @@ pub async fn get_save_history(
     })
 }
 
-// Saving history needs a contact row, so this adds the peer as a contact (unverified).
-// Turning it off deletes what was saved.
+// Only for contacts: it never adds the peer as one, since the contact list decides who gets
+// through the gate. Turning it off deletes what was saved.
 #[tauri::command]
 pub async fn set_save_history(
     state: State<'_, AppState>,
     peer_id: String,
-    name: String,
     save: bool,
 ) -> Result<(), String> {
     let peer = parse_peer(&peer_id)?;
-    let key = trust::public_key(&peer)?;
-    state.with_store(|s| {
-        s.add_contact(&key, &name)?;
+    let is_contact = state.with_store(|s| {
+        if s.contact(&peer)?.is_none() {
+            return Ok(false);
+        }
         s.set_save_history(&peer, save)?;
         if !save {
             s.delete_history(&peer)?;
         }
-        Ok(())
-    })
+        Ok(true)
+    })?;
+    if !is_contact {
+        return Err("history can only be saved with contacts: add them as a contact first".into());
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]

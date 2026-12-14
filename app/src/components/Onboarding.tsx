@@ -6,27 +6,21 @@ interface Props {
   onStarted(me: Peer): void;
 }
 
-// First launch: pick a name and a passphrase. Later launches: enter the passphrase. If the first
-// launch was cut short, the database opens without an identity and the name is asked for then.
-// The passphrase protects the database with your key, contacts and messages; it is not stored
-// anywhere, so a forgotten one cannot be recovered.
+// First launch: a name and a new passphrase. Later launches: only the passphrase, which unlocks
+// the encrypted database. If the first launch was cut short, the name is asked for after unlocking.
 export function Onboarding({ profile, onStarted }: Props) {
-  const creating = !profile.exists;
-  // Unlocked, but the database has no identity yet.
   const [needsName, setNeedsName] = useState(false);
-  const askName = creating || needsName;
-  const [name, setName] = useState(profile.legacyName ?? "");
+  const askName = !profile.exists || needsName;
+  const [name, setName] = useState(profile.savedName ?? "");
   const [passphrase, setPassphrase] = useState("");
-  const [confirm, setConfirm] = useState("");
+  const [repeat, setRepeat] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const bytes = byteLength(name.trim());
   const tooLong = bytes > profile.maxNameBytes;
-  const tooShort = creating && [...passphrase].length < profile.minPassphraseChars;
-  const mismatch = creating && confirm !== "" && confirm !== passphrase;
   const nameOk = !askName || (name.trim() !== "" && !tooLong);
-  const ready = nameOk && (creating ? !tooShort && confirm === passphrase : passphrase !== "");
+  const passphraseOk = passphrase !== "" && (profile.exists || repeat === passphrase);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -47,18 +41,9 @@ export function Onboarding({ profile, onStarted }: Props) {
       <form className="card onboarding" onSubmit={submit}>
         <h1>p2p-app</h1>
         <p className="muted">
-          {creating
-            ? "Encrypted messaging with no server in between. Your passphrase encrypts everything stored on this device and cannot be recovered if you forget it."
-            : needsName
-              ? "Setting up this profile was not finished. Pick a name to finish it."
-              : "Enter your passphrase to unlock your identity and messages."}
+          Encrypted messaging with no server in between. Your identity is a key pair made on
+          this device; no account, no phone number.
         </p>
-        {creating && profile.hasLegacyIdentity && (
-          <p className="muted small">
-            Your existing identity will be moved into the encrypted database, so your contacts
-            still recognise you. The old unencrypted key file is deleted.
-          </p>
-        )}
         {askName && (
           <>
             <label htmlFor="name">Your name</label>
@@ -79,29 +64,26 @@ export function Onboarding({ profile, onStarted }: Props) {
           type="password"
           autoFocus={!askName}
           disabled={needsName}
-          autoComplete={creating ? "new-password" : "current-password"}
           value={passphrase}
           onChange={(e) => setPassphrase(e.target.value)}
         />
-        {creating && passphrase !== "" && tooShort && (
-          <p className="error">At least {profile.minPassphraseChars} characters.</p>
-        )}
-        {creating && (
+        {!profile.exists && (
           <>
-            <label htmlFor="confirm">Repeat passphrase</label>
+            <label htmlFor="repeat">Repeat passphrase</label>
             <input
-              id="confirm"
+              id="repeat"
               type="password"
-              autoComplete="new-password"
-              value={confirm}
-              onChange={(e) => setConfirm(e.target.value)}
+              value={repeat}
+              onChange={(e) => setRepeat(e.target.value)}
             />
-            {mismatch && <p className="error">The passphrases differ.</p>}
+            {repeat !== "" && repeat !== passphrase && (
+              <p className="error">The passphrases differ.</p>
+            )}
           </>
         )}
         {error && <p className="error">{error}</p>}
-        <button type="submit" disabled={busy || !ready}>
-          {busy ? (askName ? "Creating…" : "Unlocking…") : askName ? "Create identity" : "Unlock"}
+        <button type="submit" disabled={busy || !nameOk || !passphraseOk}>
+          {busy ? "Starting…" : askName ? "Create identity" : "Unlock"}
         </button>
         {profile.profile !== "default" && <p className="muted small">Profile: {profile.profile}</p>}
       </form>

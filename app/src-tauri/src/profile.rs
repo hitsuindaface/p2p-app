@@ -65,15 +65,21 @@ impl Profile {
         }
     }
 
-    // After a successful import. The key file holds the secret key in plain text.
-    pub fn remove_legacy(&self) -> io::Result<()> {
-        for file in [IDENTITY_FILE, trust::FILE] {
-            match fs::remove_file(self.dir.join(file)) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
-        }
-        Ok(())
+    // Only once the database holds this same key. The file holds the secret key in plain text.
+    pub fn remove_legacy_key(&self) -> io::Result<()> {
+        remove_if_present(&self.dir.join(IDENTITY_FILE))
+    }
+
+    // Only once every record in it is in the database.
+    pub fn remove_legacy_verified(&self) -> io::Result<()> {
+        remove_if_present(&self.dir.join(trust::FILE))
+    }
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -115,7 +121,12 @@ mod tests {
         let loaded = profile.load_identity().unwrap().unwrap();
         assert_eq!(loaded.username.as_deref(), Some("bob"));
 
-        profile.remove_legacy().unwrap();
+        fs::write(dir.join(trust::FILE), "{}").unwrap();
+        profile.remove_legacy_key().unwrap();
+        assert!(dir.join(trust::FILE).exists());
+        profile.remove_legacy_verified().unwrap();
+        assert!(!dir.join(trust::FILE).exists());
+        profile.remove_legacy_key().unwrap();
         assert!(profile.load_identity().unwrap().is_none());
         fs::remove_dir_all(dir).unwrap();
     }
