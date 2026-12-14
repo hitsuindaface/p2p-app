@@ -72,9 +72,12 @@ impl Trust {
 pub fn public_key(peer: &PeerId) -> Result<PublicKey, String> {
     let hash: &libp2p::multihash::Multihash<64> = peer.as_ref();
     if hash.code() != 0 {
-        return Err("this peer's key is not part of its id, so no safety number can be made".into());
+        return Err(
+            "this peer's key is not part of its id, so no safety number can be made".into(),
+        );
     }
-    PublicKey::try_decode_protobuf(hash.digest()).map_err(|_| "this peer id holds no valid key".into())
+    PublicKey::try_decode_protobuf(hash.digest())
+        .map_err(|_| "this peer id holds no valid key".into())
 }
 
 // The 60-digit number both sides see, as twelve groups of five.
@@ -113,7 +116,14 @@ mod tests {
         let t = Trust::new(&dir);
         let p = Keypair::generate_ed25519().public().to_peer_id();
         assert!(t.load().unwrap().is_empty());
-        t.set(&p, Some(Verified { name: "alice".into(), verified_at: 1 })).unwrap();
+        t.set(
+            &p,
+            Some(Verified {
+                name: "alice".into(),
+                verified_at: 1,
+            }),
+        )
+        .unwrap();
         assert_eq!(t.load().unwrap()[&p.to_string()].name, "alice");
         t.set(&p, None).unwrap();
         assert!(t.load().unwrap().is_empty());
