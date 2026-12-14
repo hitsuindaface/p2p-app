@@ -1,0 +1,4 @@
+run,size_bytes,killed_after_s,partial_bytes_at_restart,after_restart,first_chunk_after_restart,sha256_match,pass
+1,268435456,8.1,62062592,file not received: /received/4994d9d7-c2-resume.bin: File exists (os error 17),not shown by the CLI,False,False
+2,268435456,6.6,46071808,file not received: /received/09c85249-c2-resume.bin: File exists (os error 17),not shown by the CLI,False,False
+3,268435456,12.1,91684864,file not received: /received/50089fbc-c2-resume.bin: File exists (os error 17),not shown by the CLI,False,False
