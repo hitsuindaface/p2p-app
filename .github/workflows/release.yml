@@ -93,20 +93,23 @@ jobs:
         if: runner.os == 'macOS'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
-      # Keeps compiled dependencies between runs, for the terminal app (root
-      # workspace) and the desktop app (its own workspace in app/src-tauri).
+      # Keeps compiled dependencies between runs. The desktop app builds into the
+      # root target/ folder too (app/.cargo/config.toml), so one cache covers both.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.name }}
-          workspaces: |
-            . -> target
-            app/src-tauri -> target
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: app/package-lock.json
+
+      # Steps run in Git Bash, whose own perl comes first on PATH and cannot build
+      # OpenSSL. Use the runner's Strawberry Perl, as PowerShell (ci.yml) does.
+      - name: Use Strawberry Perl for OpenSSL
+        if: runner.os == 'Windows'
+        run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
 
       # System packages from .dependencies, like ci.yml. Windows already has what it needs.
       - name: Install dependencies
@@ -145,7 +148,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           mkdir dist
-          bundle="app/src-tauri/target/${TARGET:+$TARGET/}release/bundle"
+          bundle="target/${TARGET:+$TARGET/}release/bundle"   # see app/.cargo/config.toml
           find "$bundle" -maxdepth 2 -type f \
             \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' \) \
             -exec cp {} dist/ \;
