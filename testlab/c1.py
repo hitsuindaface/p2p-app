@@ -18,188 +18,55 @@ the median latency is < 200 ms. The criterion passes when at least 95% of the
 runs pass (19 of 20).
 
 Run from anywhere:  python3 testlab/c1.py [--runs N] [--strict]
-Results go to testlab/results/. Uses only the Python standard library.
+Results go to testlab/results/. Uses only the Python standard library
+(and labkit.py next to this file).
 """
 
 import argparse
 import csv
-import datetime
 import math
-import os
 import re
 import signal
 import statistics
 import subprocess
 import sys
-import threading
-import time
-from pathlib import Path
 
-LAB = Path(__file__).resolve().parent
-RESULTS = LAB / "results"
+from labkit import (
+    COMPOSE,
+    RESULTS,
+    Cli,
+    LabError,
+    build_image,
+    compose,
+    discover,
+    git_commit,
+    publish_summary,
+    remove_container,
+    settle,
+    stop_on_sigterm,
+    utc_now,
+)
+
 LOGS = RESULTS / "c1-logs"
-COMPOSE = ["docker", "compose", "-f", str(LAB / "compose.yaml")]
 
 MESSAGES = 50
 DISCOVERY_LIMIT_MS = 5000
 MEDIAN_LIMIT_MS = 200
 PASS_SHARE = 19 / 20
 
-LIST_EVERY = 0.25  # seconds between `list` commands while waiting for bob
-DISCOVERY_GIVE_UP = 15.0
-START_TIMEOUT = 60.0  # alice's first line; includes creating the container
-SEARCH_END_TIMEOUT = 12.0  # a search ends after at most about 10 s
+LIST_EVERY = 0.25  # must match labkit.LIST_EVERY; shown in the summary
 SEND_TIMEOUT = 5.0
 LATE_ANSWER_WAIT = 15.0  # after a timeout, wait for the CLI to finish that send
 
-END_OF_SEARCH = re.compile(r"^(nobody found|search done, (\d+) found)$")
 
-
-class LabError(Exception):
-    """The lab itself broke (Docker, the image, the CLI), not the node under test."""
-
-
-class Alice:
-    """A fresh alice container. Every output line is stamped with time.monotonic()."""
-
-    def __init__(self, run: int):
-        self.stderr = open(LOGS / f"run-{run:02d}-alice-stderr.log", "w")
-        self.proc = subprocess.Popen(
-            COMPOSE + ["run", "--rm", "-T", "alice", "p2p-app"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=self.stderr,
-            text=True,
-            bufsize=1,
-        )
-        self.lines: list[tuple[float, str]] = []
-        self.commands: list[tuple[float, str]] = []
-        self.changed = threading.Condition()
-        self.reader = threading.Thread(target=self._read, daemon=True)
-        self.reader.start()
-
-    def _read(self):
-        for line in self.proc.stdout:
-            stamp = time.monotonic()
-            with self.changed:
-                self.lines.append((stamp, line.rstrip("\r\n")))
-                self.changed.notify_all()
-        with self.changed:
-            self.changed.notify_all()
-
-    def write(self, command: str) -> float:
-        stamp = time.monotonic()
-        self.commands.append((stamp, command))
-        try:
-            self.proc.stdin.write(command + "\n")
-            self.proc.stdin.flush()
-        except (BrokenPipeError, OSError) as e:
-            raise LabError(f"alice stopped reading commands: {e}") from e
-        return stamp
-
-    def wait_for(self, match, start: int, timeout: float):
-        """First line from index `start` on for which match(text) is true.
-        Returns (index, stamp, text), or None after `timeout` seconds."""
-        deadline = time.monotonic() + timeout
-        with self.changed:
-            while True:
-                for i in range(start, len(self.lines)):
-                    stamp, text = self.lines[i]
-                    if match(text):
-                        return i, stamp, text
-                start = len(self.lines)
-                left = deadline - time.monotonic()
-                if left <= 0 or (self.proc.poll() is not None and not self.reader.is_alive()):
-                    return None
-                self.changed.wait(left)
-
-    def wait_quiet(self, quiet: float, timeout: float):
-        """Waits until alice has printed nothing for `quiet` seconds."""
-        deadline = time.monotonic() + timeout
-        with self.changed:
-            while time.monotonic() < deadline:
-                last = self.lines[-1][0] if self.lines else 0.0
-                left = last + quiet - time.monotonic()
-                if left <= 0:
-                    return
-                self.changed.wait(min(left, deadline - time.monotonic()))
-
-    def count(self) -> int:
-        with self.changed:
-            return len(self.lines)
-
-    def stop(self):
-        if self.proc.poll() is None:
-            try:
-                self.write("quit")
-            except LabError:
-                pass
-            try:
-                self.proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
-        self.reader.join(timeout=5)
-        self.stderr.close()
-
-    def save_transcript(self, path: Path, t0: float):
-        """alice's stdout and the commands sent to it, in time order, in ms from t0."""
-        events = [(s, "<", c) for s, c in self.commands] + [(s, ">", t) for s, t in self.lines]
-        with open(path, "w") as f:
-            for stamp, way, text in sorted(events, key=lambda e: e[0]):
-                f.write(f"{(stamp - t0) * 1000:9.1f} ms {way} {text}\n")
-
-
-def compose(*args, check=True, capture=False):
-    result = subprocess.run(
-        COMPOSE + list(args),
-        stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-        stderr=subprocess.PIPE if capture else subprocess.DEVNULL,
-        text=True,
-    )
-    if check and result.returncode != 0:
-        raise LabError(f"docker compose {' '.join(args)} failed ({result.returncode})")
-    return result.stdout if capture else ""
-
-
-def discover(alice: Alice):
-    """Returns (discovery_ms, t0). discovery_ms is None when bob is not found in time."""
-    first = alice.wait_for(lambda _: True, 0, START_TIMEOUT)
-    if first is None:
-        raise LabError("alice printed nothing; see the run's alice-stderr.log")
-    _, t0, _ = first
-    deadline = t0 + DISCOVERY_GIVE_UP
-    while time.monotonic() < deadline:
-        alice.write("list")
-        # Search from the start: the answer may belong to an earlier `list`.
-        found = alice.wait_for(lambda t: "(lan)" in t, 0, LIST_EVERY)
-        if found is not None:
-            return round((found[1] - t0) * 1000), t0
-    return None, t0
-
-
-def settle(alice: Alice) -> bool:
-    """Makes sure `send 0` goes to bob. Each `list` empties the CLI's peer list,
-    and polling may have left a search running. So wait until alice is quiet,
-    run one last `list` (it replaces any running search, which then prints
-    nothing more) and wait for it to end with bob in the list."""
-    for _ in range(3):
-        alice.wait_quiet(0.5, SEARCH_END_TIMEOUT)
-        start = alice.count()
-        alice.write("list")
-        end = alice.wait_for(lambda t: END_OF_SEARCH.match(t) is not None, start, SEARCH_END_TIMEOUT)
-        if end is not None and END_OF_SEARCH.match(end[2]).group(2) not in (None, "0"):
-            return True
-    return False
-
-
-def send_messages(alice: Alice, run: int):
-    """Returns one latency in ms per message, or None for a failed message."""
+def send_messages(alice: Cli, run: int, index: int = 0):
+    """Sends MESSAGES messages to peer `index` of alice's last list. Returns one
+    latency in ms per message, or None for a failed message."""
     latencies = []
     for i in range(1, MESSAGES + 1):
         text = f"c1-{run}-{i}"
         start = alice.count()
-        sent = alice.write(f"send 0 {text}")
+        sent = alice.write(f"send {index} {text}")
 
         def answer(line, text=text):
             return ("(you) -> " in line and line.endswith(f": {text}")) or line.startswith(
@@ -234,7 +101,9 @@ def p95(values):
 def one_run(run: int) -> dict:
     compose("down", "--volumes", "--timeout", "5")
     compose("up", "-d", "bob")
-    alice = Alice(run)
+    name = f"p2p-c1-alice-{run}"
+    remove_container(name)
+    alice = Cli.in_container("alice", name, LOGS / f"run-{run:02d}-alice-stderr.log", rm=True)
     t0 = None
     try:
         discovery_ms, t0 = discover(alice)
@@ -267,32 +136,28 @@ def one_run(run: int) -> dict:
     return row
 
 
-def git_commit() -> str:
-    try:
-        return subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=LAB,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        return "unknown"
+LAB_NOTES = [
+    "- The lab network is a Docker bridge on one machine, not real Wi-Fi.",
+    f"- Discovery time includes up to {int(LIST_EVERY * 1000)} ms of polling: alice runs "
+    f"`list` every {int(LIST_EVERY * 1000)} ms until bob shows up.",
+    "- Latency is measured on alice's clock, from writing `send` to the acknowledgement "
+    "line, so it includes Docker's stdin and stdout forwarding.",
+]
 
 
-def summary(rows, runs: int) -> tuple[str, bool]:
+def summary(rows, runs: int, title="C1 in the test lab", notes=LAB_NOTES, peer="bob") -> tuple[str, bool]:
     passed = sum(1 for r in rows if r["pass"])
     needed = math.ceil(PASS_SHARE * runs - 1e-9)
     ok = len(rows) == runs and passed >= needed
     verdict = "PASS" if ok else "FAIL"
-    date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    date = utc_now()
     lines = [
-        f"## C1 in the test lab: {verdict}",
+        f"## {title}: {verdict}",
         "",
         f"**{passed} of {runs} runs passed** ({needed} needed). "
         f"Commit `{git_commit()}`, {date}.",
         "",
-        "| Run | Discovery (ms) | Median (ms) | p95 (ms) | Max (ms) | Acked | Received by bob | Pass |",
+        f"| Run | Discovery (ms) | Median (ms) | p95 (ms) | Max (ms) | Acked | Received by {peer} | Pass |",
         "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for r in rows:
@@ -308,41 +173,27 @@ def summary(rows, runs: int) -> tuple[str, bool]:
         "",
         "Notes:",
         "",
-        "- The lab network is a Docker bridge on one machine, not real Wi-Fi.",
-        f"- Discovery time includes up to {int(LIST_EVERY * 1000)} ms of polling: alice runs "
-        f"`list` every {int(LIST_EVERY * 1000)} ms until bob shows up.",
-        "- Latency is measured on alice's clock, from writing `send` to the acknowledgement "
-        "line, so it includes Docker's stdin and stdout forwarding.",
+        *notes,
         "",
     ]
     return "\n".join(lines), ok
 
 
-def write_results(rows, runs: int) -> bool:
+def write_results(rows, runs: int, prefix="c1", **summary_args) -> bool:
     fields = ["run", "discovery_ms", "median_ms", "p95_ms", "max_ms", "acked", "received_by_bob", "pass"]
-    with open(RESULTS / "c1-runs.csv", "w", newline="") as f:
-        out = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+    with open(RESULTS / f"{prefix}-runs.csv", "w", newline="") as f:
+        out = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
         out.writeheader()
         out.writerows(rows)
-    with open(RESULTS / "c1-latencies.csv", "w", newline="") as f:
-        out = csv.writer(f)
+    with open(RESULTS / f"{prefix}-latencies.csv", "w", newline="") as f:
+        out = csv.writer(f, lineterminator="\n")
         out.writerow(["run", "i", "ms"])
         for r in rows:
             for i, ms in enumerate(r["latencies"], start=1):
                 out.writerow([r["run"], i, "" if ms is None else round(ms, 1)])
-    text, ok = summary(rows, runs)
-    (RESULTS / "c1-summary.md").write_text(text)
-    step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if step_summary:
-        with open(step_summary, "a") as f:
-            f.write(text + "\n")
-    print("\n" + text)
+    text, ok = summary(rows, runs, **summary_args)
+    publish_summary(text, RESULTS / f"{prefix}-summary.md")
     return ok
-
-
-def stop_on_sigterm(*_):
-    # CI cancels a job with SIGTERM; turn it into an exception so cleanup runs.
-    raise KeyboardInterrupt
 
 
 def main() -> int:
@@ -357,9 +208,7 @@ def main() -> int:
     LOGS.mkdir(parents=True, exist_ok=True)
     rows = []
     try:
-        print("Building the node image...", flush=True)
-        if subprocess.run(COMPOSE + ["build", "--quiet"]).returncode != 0:
-            raise LabError("building the node image failed")
+        build_image()
         for run in range(1, args.runs + 1):
             row = one_run(run)
             rows.append(row)

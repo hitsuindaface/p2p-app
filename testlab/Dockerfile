@@ -22,8 +22,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM docker.io/library/debian:trixie-slim
 # iproute2 gives `tc`, which the lab uses to slow down or break the network.
+# iperf3 measures the link for C2, tcpdump captures traffic for the leak test,
+# and netcat sends the leak test's plain-text control.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends iproute2 \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      iproute2 iperf3 tcpdump netcat-openbsd \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/p2p-app /usr/local/bin/p2p-app
 COPY testlab/offline.sh /usr/local/bin/offline.sh
