@@ -15,6 +15,7 @@ name: release
 on:
   push:
     tags: ["v*"]
+    branches: [devops/release]   # TEMPORARY: test runs before this file is on main; removed before review
   workflow_dispatch:        # adds a "Run workflow" button in the Actions tab
 
 # Two pushes of the same tag never build at the same time; the second waits.
@@ -167,7 +168,7 @@ jobs:
   release:
     name: draft release
     needs: build
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
