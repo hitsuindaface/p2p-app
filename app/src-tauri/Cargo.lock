@@ -3786,12 +3786,14 @@ dependencies = [
  "blake3",
  "libp2p",
  "p2p-app",
+ "rand",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

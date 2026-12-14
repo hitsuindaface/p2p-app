@@ -23,19 +23,45 @@ const COLUMNS: &str =
     "peer_id, public_key, display_name, verified, save_history, added_at, verified_at";
 
 impl Store {
+    /// Adds a contact, or renames it if it exists.
     pub fn upsert_contact(
         &self,
         public_key: &PublicKey,
         display_name: &str,
+    ) -> Result<PeerId, StorageError> {
+        self.insert_contact(
+            public_key,
+            display_name,
+            "DO UPDATE SET display_name = excluded.display_name",
+        )
+    }
+
+    /// Like `upsert_contact`, but keeps the name of a contact that already exists, so the name
+    /// stored when it was verified stays put.
+    pub fn add_contact(
+        &self,
+        public_key: &PublicKey,
+        display_name: &str,
+    ) -> Result<PeerId, StorageError> {
+        self.insert_contact(public_key, display_name, "DO NOTHING")
+    }
+
+    fn insert_contact(
+        &self,
+        public_key: &PublicKey,
+        display_name: &str,
+        on_conflict: &str,
     ) -> Result<PeerId, StorageError> {
         if display_name.len() > MAX_DISPLAY_NAME {
             return Err(StorageError::TooLong("display name"));
         }
         let peer_id = public_key.to_peer_id();
         self.conn.execute(
-            "INSERT INTO contacts (peer_id, public_key, display_name, added_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (peer_id) DO UPDATE SET display_name = excluded.display_name",
+            &format!(
+                "INSERT INTO contacts (peer_id, public_key, display_name, added_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (peer_id) {on_conflict}"
+            ),
             params![
                 peer_id.to_bytes(),
                 public_key.encode_protobuf(),
@@ -76,6 +102,23 @@ impl Store {
             )
             .optional()?
             .ok_or(StorageError::UnknownContact)
+    }
+
+    /// Marks a contact as verified (safety numbers compared) at `verified_at` (Unix ms), or
+    /// clears it with `None`.
+    pub fn set_verified(
+        &self,
+        peer: &PeerId,
+        verified_at: Option<i64>,
+    ) -> Result<(), StorageError> {
+        let n = self.conn.execute(
+            "UPDATE contacts SET verified = ?1, verified_at = ?2 WHERE peer_id = ?3",
+            params![verified_at.is_some(), verified_at, peer.to_bytes()],
+        )?;
+        if n == 0 {
+            return Err(StorageError::UnknownContact);
+        }
+        Ok(())
     }
 
     pub fn set_save_history(&self, peer: &PeerId, save: bool) -> Result<(), StorageError> {
@@ -164,6 +207,31 @@ pub(crate) mod tests {
         assert_eq!(store.save_history(&id).unwrap(), Some(false));
         store.upsert_contact(&k, "B").unwrap();
         assert_eq!(store.save_history(&id).unwrap(), Some(false));
+    }
+
+    #[test]
+    fn add_contact_keeps_an_existing_name() {
+        let (_dir, store) = test_util::store();
+        let k = key();
+        let id = store.add_contact(&k, "alice").unwrap();
+        store.add_contact(&k, "mallory").unwrap();
+        assert_eq!(store.contact(&id).unwrap().unwrap().display_name, "alice");
+    }
+
+    #[test]
+    fn verified_can_be_set_and_cleared() {
+        let (_dir, store) = test_util::store();
+        let id = store.upsert_contact(&key(), "Bob").unwrap();
+        store.set_verified(&id, Some(42)).unwrap();
+        let c = store.contact(&id).unwrap().unwrap();
+        assert!(c.verified && c.verified_at == Some(42));
+        store.set_verified(&id, None).unwrap();
+        let c = store.contact(&id).unwrap().unwrap();
+        assert!(!c.verified && c.verified_at.is_none());
+        assert!(matches!(
+            store.set_verified(&key().to_peer_id(), Some(1)),
+            Err(StorageError::UnknownContact)
+        ));
     }
 
     #[test]

@@ -27,6 +27,9 @@ export interface IncomingMessage {
 
 export interface Profile {
   profile: string;
+  // False on first launch: ask for a name and a new passphrase instead of the existing one.
+  exists: boolean;
+  // Only on first launch after an older version that kept the key in a plain file.
   savedName: string | null;
   // Set when the node already runs (for example after a reload).
   me: Peer | null;
@@ -93,7 +96,11 @@ export interface DropHandlers {
 
 export interface Api {
   getProfile(): Promise<Profile>;
-  startNode(username: string): Promise<Peer>;
+  // Opens the encrypted database and starts the node. On first launch (profile.exists is false)
+  // this creates the database with the passphrase and an identity named `username`. Resolves
+  // null if the database has no identity yet (an interrupted first launch): call again with a
+  // username.
+  unlock(passphrase: string, username?: string): Promise<Peer | null>;
   // Results arrive through Handlers.peerFound, then one searchDone within about 10 s.
   search(): Promise<void>;
   // Resolves once the peer confirmed it got the message.
@@ -123,7 +130,7 @@ const fileInfo = (paths: string[]): Promise<OutgoingFile[]> =>
 
 const tauriApi: Api = {
   getProfile: () => invoke("get_profile"),
-  startNode: (username) => invoke("start_node", { username }),
+  unlock: (passphrase, username) => invoke("unlock", { passphrase, username }),
   search: () => invoke("search"),
   sendMessage: (peerId, text) => invoke("send_message", { peerId, text }),
   subscribe(h) {
@@ -188,10 +195,17 @@ function mockApi(): Api {
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   return {
     async getProfile() {
-      return { profile: "mock", savedName: null, me, maxNameBytes: 32, maxMessageBytes: 1022 };
+      return {
+        profile: "mock",
+        exists: false,
+        savedName: null,
+        me,
+        maxNameBytes: 32,
+        maxMessageBytes: 1022,
+      };
     },
-    async startNode(username) {
-      me = { id: "12D3KooWMockMe0000000000000000000000000000000000me", name: username, lan: true };
+    async unlock(_passphrase, username) {
+      me = { id: "12D3KooWMockMe0000000000000000000000000000000000me", name: username ?? "me", lan: true };
       return me;
     },
     async search() {

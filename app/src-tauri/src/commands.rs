@@ -1,8 +1,9 @@
 // The bridge between the UI and the networking library.
 //
-// UI -> Rust (invoke):  get_profile, start_node, search, send_message,
+// UI -> Rust (invoke):  get_profile, unlock, search, send_message,
 //                       safety_number, get_verified, set_verified, file_info, send_file,
-//                       accept_file, decline_file
+//                       accept_file, decline_file, get_history_chats, get_history,
+//                       get_save_history, set_save_history, set_name
 // Rust -> UI (events):  "peer-found" Peer, "search-done", "message" Message,
 //                       "file-offer" FileOffer, "file-progress" FileProgress
 //
@@ -17,30 +18,79 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use libp2p::PeerId;
-use libp2p::identity::Keypair;
+use p2p_app::crypto::envelope::Kind;
+use p2p_app::crypto::identity::Identity as SigningKey;
 use p2p_app::networking::identity::MAX_USERNAME;
 use p2p_app::networking::protocol::MAX_PAYLOAD;
+use p2p_app::storage::{Direction, NewMessage, Status, StorageError, Store, StoredIdentity};
 use p2p_app::{Config, Event, Identity, Node, Peer, Route};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
+use zeroize::Zeroize;
 
 use crate::profile::Profile;
 use crate::trust::{self, Trust, Verified};
 
+// Shortest passphrase accepted when a profile is created.
+const MIN_PASSPHRASE_CHARS: usize = 8;
+// Messages loaded per chat when the app starts.
+const HISTORY_LIMIT: u32 = 500;
+
 pub struct AppState {
     pub profile: Profile,
-    pub trust: Trust,
-    // None until the user has picked a name and start_node has run.
+    // None until the user has entered the passphrase and `unlock` has run.
+    pub store: Mutex<Option<Store>>,
+    // Held for a whole unlock, so two at once cannot both create the database.
+    pub unlocking: tokio::sync::Mutex<()>,
     pub node: Mutex<Option<Node>>,
     // The UI's transferId for each file being sent, by receiver and hash.
     pub transfers: Mutex<HashMap<(PeerId, [u8; 32]), String>>,
 }
 
 impl AppState {
+    fn with_store<T>(
+        &self,
+        f: impl FnOnce(&Store) -> Result<T, StorageError>,
+    ) -> Result<T, String> {
+        let guard = lock(&self.store)?;
+        let store = guard
+            .as_ref()
+            .ok_or("locked: enter your passphrase first")?;
+        f(store).map_err(|e| e.to_string())
+    }
+
+    fn is_unlocked(&self) -> Result<bool, String> {
+        Ok(lock(&self.store)?.is_some())
+    }
+
+    // Writes a chat message to the history if the user chose to keep history with this peer;
+    // a message already saved under this id is left as it is. Returns whether it is saved.
+    // Never fails the caller; the log line has no message content (T11).
+    fn remember(&self, peer: &PeerId, direction: Direction, msg_id: [u8; 16], text: &str) -> bool {
+        let msg = NewMessage {
+            peer: *peer,
+            msg_id,
+            kind: Kind::Text,
+            body: text.as_bytes().to_vec(),
+            sent_at: now_ms(),
+            // The node does not hand over the signed envelope yet.
+            envelope: Vec::new(),
+        };
+        // Only contacts have a history setting; messages with anyone else are never saved.
+        let saved = self.with_store(|s| match s.save(&msg, direction) {
+            Err(StorageError::UnknownContact) => Ok(None),
+            other => other,
+        });
+        saved
+            .unwrap_or_else(|e| {
+                eprintln!("[app] could not save a message to the history: {e}");
+                None
+            })
+            .is_some()
+    }
+
     fn node(&self) -> Result<Node, String> {
-        self.node
-            .lock()
-            .map_err(|_| "app state is broken, restart the app".to_string())?
+        lock(&self.node)?
             .clone()
             .ok_or_else(|| "not started yet".to_string())
     }
@@ -67,6 +117,8 @@ impl From<&Peer> for PeerDto {
 
 #[derive(Clone, Serialize)]
 pub struct MessageDto {
+    // Matches the key of the same message in get_history.
+    key: String,
     from: PeerDto,
     text: String,
     // Unix milliseconds, local receive time.
@@ -104,7 +156,10 @@ pub struct RouteDto {
 #[serde(rename_all = "camelCase")]
 pub struct ProfileDto {
     profile: String,
-    // From the saved identity, to fill in the name field.
+    // False on first launch: the UI asks for a name and a new passphrase instead of the old one.
+    exists: bool,
+    // On first launch after an older version that kept the key in a plain file: the name from
+    // that file, to fill in the name field. The key itself is moved into the database.
     saved_name: Option<String>,
     // Set when the node is already running (for example after a page reload).
     me: Option<PeerDto>,
@@ -114,14 +169,20 @@ pub struct ProfileDto {
 
 #[tauri::command]
 pub async fn get_profile(state: State<'_, AppState>) -> Result<ProfileDto, String> {
-    let saved_name = state
-        .profile
-        .load_identity()
-        .map_err(|e| e.to_string())?
-        .and_then(|id| id.username);
     let me = state.node().ok().map(|n| PeerDto::from(n.me()));
+    let exists = state.profile.exists();
+    let saved_name = if exists {
+        None
+    } else {
+        state
+            .profile
+            .load_identity()
+            .map_err(|e| e.to_string())?
+            .and_then(|id| id.username)
+    };
     Ok(ProfileDto {
         profile: state.profile.name.clone(),
+        exists,
         saved_name,
         me,
         max_name_bytes: MAX_USERNAME,
@@ -129,40 +190,56 @@ pub async fn get_profile(state: State<'_, AppState>) -> Result<ProfileDto, Strin
     })
 }
 
-// Loads this profile's key (or makes one on first start), saves the chosen name and
-// starts the node. Calling it again once the node runs returns the running node.
+// Opens the encrypted database with the passphrase (creating it on first launch) and starts the
+// node. Returns None when the database has no identity yet and no `username` was given: the UI
+// then asks for a name and calls again. That happens if the first launch was cut short.
+// Calling it again once the node runs returns the running node.
 #[tauri::command]
-pub async fn start_node(
+pub async fn unlock(
     app: AppHandle,
     state: State<'_, AppState>,
-    username: String,
-) -> Result<PeerDto, String> {
-    let mut slot = state
-        .node
-        .lock()
-        .map_err(|_| "app state is broken, restart the app".to_string())?;
-    if let Some(node) = slot.as_ref() {
-        return Ok(PeerDto::from(node.me()));
+    mut passphrase: String,
+    username: Option<String>,
+) -> Result<Option<PeerDto>, String> {
+    let secret = zeroize::Zeroizing::new(passphrase.as_bytes().to_vec());
+    passphrase.zeroize();
+    let _one_at_a_time = state.unlocking.lock().await;
+    if let Ok(node) = state.node() {
+        return Ok(Some(PeerDto::from(node.me())));
+    }
+    let username = username.as_deref().map(check_username).transpose()?;
+
+    if !state.is_unlocked()? {
+        if !state.profile.exists() {
+            check_new_passphrase(&secret)?;
+            if username.is_none() {
+                return Err("pick a name".into());
+            }
+        }
+        // Argon2 takes a second or so: keep it off the runtime's worker threads.
+        let dir = state.profile.dir.clone();
+        let store = tauri::async_runtime::spawn_blocking(move || Store::open(&dir, &secret))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        *lock(&state.store)? = Some(store);
     }
 
-    let username = check_username(&username)?;
-    let identity = match state.profile.load_identity().map_err(|e| e.to_string())? {
-        Some(saved) => Identity {
-            keypair: saved.keypair,
-            username: Some(username),
-        },
-        None => Identity {
-            keypair: Keypair::generate_ed25519(),
-            username: Some(username),
+    let stored = match state.with_store(|s| s.identity())? {
+        Some(found) => found,
+        None => match username {
+            Some(name) => create_identity(&state, &name)?,
+            None => return Ok(None),
         },
     };
-    state
-        .profile
-        .save_identity(&identity)
-        .map_err(|e| format!("could not save your key: {e}"))?;
+    finish_legacy_import(&state, &stored);
 
+    let mut slot = lock(&state.node)?;
     let cfg = Config {
-        identity,
+        identity: Identity {
+            keypair: stored.identity.swarm_keypair(),
+            username: stored.username,
+        },
         // Any free port, so several copies can run on one machine.
         tcp_port: 0,
         lan_discovery: true,
@@ -217,6 +294,21 @@ pub async fn start_node(
                         },
                     )
                 }
+                Event::Message { from, data } => {
+                    let text = String::from_utf8_lossy(&data).into_owned();
+                    let msg_id: [u8; 16] = rand::random();
+                    app.state::<AppState>()
+                        .remember(&from.id, Direction::In, msg_id, &text);
+                    app.emit(
+                        "message",
+                        MessageDto {
+                            key: in_key(&msg_id),
+                            from: PeerDto::from(&from),
+                            text,
+                            at: now_ms(),
+                        },
+                    )
+                }
                 Event::Route { peer, route } => app.emit(
                     "peer-route",
                     RouteDto {
@@ -229,21 +321,90 @@ pub async fn start_node(
                         },
                     },
                 ),
-                Event::Message { from, data } => app.emit(
-                    "message",
-                    MessageDto {
-                        from: PeerDto::from(&from),
-                        text: String::from_utf8_lossy(&data).into_owned(),
-                        at: now_ms(),
-                    },
-                ),
             };
             if let Err(e) = sent {
                 eprintln!("[app] could not pass an event to the UI: {e}");
             }
         }
     });
-    Ok(me)
+    Ok(Some(me))
+}
+
+// A new identity named `name`. If an older version left a key file, that key is kept, so the
+// PeerId stays the same.
+fn create_identity(state: &AppState, name: &str) -> Result<StoredIdentity, String> {
+    let old = state.profile.load_identity().map_err(|e| e.to_string())?;
+    state.with_store(|s| {
+        let key = match old {
+            Some(old) => SigningKey::from_keypair(old.keypair)?,
+            None => SigningKey::generate(),
+        };
+        s.import_identity(key, Some(name))
+    })
+}
+
+// Moves what an older version kept in plain files into the database, and deletes each file only
+// once everything in it is safely stored. Runs on every unlock, so a move that was cut short or
+// failed is finished next time. Best effort: problems are logged and never block unlocking.
+fn finish_legacy_import(state: &AppState, me: &StoredIdentity) {
+    match state.profile.load_identity() {
+        Ok(None) => {}
+        // The database identity was made from this key, so the plain copy can go.
+        Ok(Some(old)) if old.keypair.public().to_peer_id() == me.identity.peer_id() => {
+            if let Err(e) = state.profile.remove_legacy_key() {
+                eprintln!("[app] could not delete the old key file: {e}");
+            }
+        }
+        // Never delete a secret key that is not the one in use. The verified list belongs with
+        // that key, so it stays too.
+        Ok(Some(_)) => {
+            return eprintln!("[app] the old key file holds a different key; it was left in place");
+        }
+        Err(e) => {
+            return eprintln!("[app] could not read the old key file; it was left in place: {e}");
+        }
+    }
+
+    let verified = match Trust::new(&state.profile.dir).load() {
+        Ok(v) => v,
+        Err(e) => {
+            return eprintln!(
+                "[app] could not read the old verified list; it was left in place: {e}"
+            );
+        }
+    };
+    let mut all_stored = true;
+    for (id, v) in &verified {
+        // An entry without a usable key can never be imported, so keeping the file for it
+        // would not help.
+        let Ok(key) = parse_peer(id).and_then(|peer| trust::public_key(&peer)) else {
+            eprintln!("[app] skipped a verified contact with an unusable peer id");
+            continue;
+        };
+        let peer = key.to_peer_id();
+        let stored = state.with_store(|s| {
+            // Already moved by an earlier unlock, or changed by the user since: theirs wins.
+            if s.contact(&peer)?.is_some() {
+                return Ok(());
+            }
+            s.add_contact(&key, &v.name)?;
+            s.set_verified(&peer, Some(v.verified_at as i64))
+        });
+        if let Err(e) = stored {
+            eprintln!("[app] could not import a verified contact: {e}");
+            all_stored = false;
+        }
+    }
+    if all_stored && let Err(e) = state.profile.remove_legacy_verified() {
+        eprintln!("[app] could not delete the old verified list: {e}");
+    }
+}
+
+// Stores a new name. The running node keeps announcing the old one until the app restarts.
+#[tauri::command]
+pub async fn set_name(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    let name = check_username(&name)?;
+    state.with_store(|s| s.set_username(Some(&name)))
 }
 
 // Results arrive as "peer-found" events, then one "search-done" within about 10 seconds.
@@ -252,13 +413,20 @@ pub async fn search(state: State<'_, AppState>) -> Result<(), String> {
     state.node()?.search().map_err(|e| e.to_string())
 }
 
-// Resolves once the peer has confirmed it got the message.
+// Resolves once the peer has confirmed it got the message. `msg_id` (32 hex digits) names the
+// message in the history: a retry passes the same one, so it updates the saved copy. Without it
+// a new id is made, so a retry is saved as a new message.
 #[tauri::command]
 pub async fn send_message(
     state: State<'_, AppState>,
     peer_id: String,
     text: String,
+    msg_id: Option<String>,
 ) -> Result<(), String> {
+    let msg_id = match msg_id {
+        Some(hex) => parse_msg_id(&hex)?,
+        None => rand::random(),
+    };
     let node = state.node()?;
     let to: PeerId = peer_id.parse().map_err(|_| "not a valid peer id")?;
     if text.trim().is_empty() {
@@ -267,9 +435,17 @@ pub async fn send_message(
     if text.len() > MAX_PAYLOAD {
         return Err(format!("message is longer than {MAX_PAYLOAD} bytes"));
     }
-    node.send(to, text.as_bytes())
-        .await
-        .map_err(|e| e.to_string())
+    let saved = state.remember(&to, Direction::Out, msg_id, &text);
+    let result = node.send(to, text.as_bytes()).await;
+    if saved {
+        let status = if result.is_ok() {
+            Status::Delivered
+        } else {
+            Status::Failed
+        };
+        let _ = state.with_store(|s| s.set_status(&to, &msg_id, status));
+    }
+    result.map_err(|e| e.to_string())
 }
 
 // The 60-digit number both users compare to make sure nobody sits in between.
@@ -284,7 +460,19 @@ pub async fn safety_number(state: State<'_, AppState>, peer_id: String) -> Resul
 pub async fn get_verified(
     state: State<'_, AppState>,
 ) -> Result<BTreeMap<String, Verified>, String> {
-    state.trust.load().map_err(|e| e.to_string())
+    state.with_store(|s| {
+        Ok(s.contacts()?
+            .into_iter()
+            .filter(|c| c.verified)
+            .map(|c| {
+                let record = Verified {
+                    name: c.display_name,
+                    verified_at: c.verified_at.unwrap_or(c.added_at) as u64,
+                };
+                (c.peer_id.to_string(), record)
+            })
+            .collect())
+    })
 }
 
 #[tauri::command]
@@ -296,15 +484,115 @@ pub async fn set_verified(
 ) -> Result<(), String> {
     let peer = parse_peer(&peer_id)?;
     // Only keys that have a safety number can be verified.
-    trust::public_key(&peer)?;
-    let record = verified.then(|| Verified {
-        name,
-        verified_at: now_ms(),
-    });
-    state
-        .trust
-        .set(&peer, record)
-        .map_err(|e| format!("could not save: {e}"))
+    let key = trust::public_key(&peer)?;
+    state.with_store(|s| {
+        if !verified {
+            // Nothing to clear for a peer that is not a contact.
+            return match s.set_verified(&peer, None) {
+                Err(StorageError::UnknownContact) => Ok(()),
+                other => other,
+            };
+        }
+        // The name at verification time is what lookalike warnings compare against.
+        s.upsert_contact(&key, &name)?;
+        s.set_verified(&peer, Some(now_ms() as i64))
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryDto {
+    key: String,
+    mine: bool,
+    text: String,
+    at: u64,
+    // "sent" or "failed", like the UI's ChatMessage.status.
+    status: &'static str,
+}
+
+// Contacts whose history is kept, so their chats can be listed before they are online.
+#[tauri::command]
+pub async fn get_history_chats(state: State<'_, AppState>) -> Result<Vec<PeerDto>, String> {
+    state.with_store(|s| {
+        Ok(s.contacts()?
+            .into_iter()
+            .filter(|c| c.save_history == Some(true))
+            .map(|c| PeerDto {
+                id: c.peer_id.to_string(),
+                name: c.display_name,
+                lan: false,
+            })
+            .collect())
+    })
+}
+
+// Saved text messages with a peer, oldest first.
+#[tauri::command]
+pub async fn get_history(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<Vec<HistoryDto>, String> {
+    let peer = parse_peer(&peer_id)?;
+    state.with_store(|s| {
+        Ok(s.history(&peer, None, HISTORY_LIMIT)?
+            .into_iter()
+            .filter(|m| m.kind == Kind::Text)
+            .map(|m| HistoryDto {
+                // Outgoing keys are the msg_id, which a retry passes back to send_message.
+                key: match m.direction {
+                    Direction::Out => hex(&m.msg_id),
+                    Direction::In => in_key(&m.msg_id),
+                },
+                mine: m.direction == Direction::Out,
+                text: String::from_utf8_lossy(&m.body).into_owned(),
+                at: m.sent_at,
+                status: match m.status {
+                    Status::Received | Status::Delivered => "sent",
+                    // Still "sending" after a restart means it never got confirmed.
+                    _ => "failed",
+                },
+            })
+            .collect())
+    })
+}
+
+// None: the user has not been asked yet, or the peer is not a contact (then history cannot be
+// saved; set_save_history says so).
+#[tauri::command]
+pub async fn get_save_history(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<Option<bool>, String> {
+    let peer = parse_peer(&peer_id)?;
+    state.with_store(|s| match s.save_history(&peer) {
+        Err(StorageError::UnknownContact) => Ok(None),
+        other => other,
+    })
+}
+
+// Only for contacts: it never adds the peer as one, since the contact list decides who gets
+// through the gate. Turning it off deletes what was saved.
+#[tauri::command]
+pub async fn set_save_history(
+    state: State<'_, AppState>,
+    peer_id: String,
+    save: bool,
+) -> Result<(), String> {
+    let peer = parse_peer(&peer_id)?;
+    let is_contact = state.with_store(|s| {
+        if s.contact(&peer)?.is_none() {
+            return Ok(false);
+        }
+        s.set_save_history(&peer, save)?;
+        if !save {
+            s.delete_history(&peer)?;
+        }
+        Ok(true)
+    })?;
+    if !is_contact {
+        return Err("history can only be saved with contacts: add them as a contact first".into());
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -407,6 +695,32 @@ fn parse_hash(hex: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "not a valid file hash".to_string())
 }
 
+fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
+    m.lock()
+        .map_err(|_| "app state is broken, restart the app".to_string())
+}
+
+fn parse_msg_id(hex: &str) -> Result<[u8; 16], String> {
+    let bad = || "not a valid message id".to_string();
+    if hex.len() != 32 || !hex.is_ascii() {
+        return Err(bad());
+    }
+    let mut out = [0u8; 16];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    Ok(out)
+}
+
+// Incoming and outgoing messages may share a msg_id, so incoming keys get a prefix.
+fn in_key(msg_id: &[u8; 16]) -> String {
+    format!("in-{}", hex(msg_id))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn parse_peer(id: &str) -> Result<PeerId, String> {
     id.parse().map_err(|_| "not a valid peer id".to_string())
 }
@@ -425,6 +739,15 @@ fn check_username(name: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
+fn check_new_passphrase(passphrase: &[u8]) -> Result<(), String> {
+    match std::str::from_utf8(passphrase) {
+        Ok(p) if p.chars().count() >= MIN_PASSPHRASE_CHARS => Ok(()),
+        _ => Err(format!(
+            "passphrase must be at least {MIN_PASSPHRASE_CHARS} characters"
+        )),
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -434,6 +757,22 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_passphrases_have_a_minimum_length() {
+        assert!(check_new_passphrase(b"short").is_err());
+        assert!(check_new_passphrase(b"long enough").is_ok());
+        assert!(check_new_passphrase(&[0xff; 20]).is_err());
+    }
+
+    #[test]
+    fn msg_ids_round_trip_through_hex() {
+        let id: [u8; 16] = rand::random();
+        assert_eq!(parse_msg_id(&hex(&id)).unwrap(), id);
+        assert!(parse_msg_id("abc").is_err());
+        assert!(parse_msg_id(&"zz".repeat(16)).is_err());
+        assert!(parse_msg_id(&"é".repeat(16)).is_err());
+    }
 
     #[test]
     fn usernames() {
