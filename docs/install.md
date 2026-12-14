@@ -90,10 +90,19 @@ Ubuntu 22.04, `libfuse2t64` on Ubuntu 24.04) or use the `.deb`.
 - **Internet:** if the computers are on different networks, both must be online.
   Finding each other then takes up to about a minute.
 
-## 4. Starting fresh
+## 4. First start: name and passphrase
 
-The app keeps your identity (your key and name), the contacts you have marked as
-verified, and the app window's own data in one folder per computer:
+The first time you open the app, it asks for a name and a new passphrase of at
+least 8 characters. The passphrase encrypts everything the app saves on your
+computer, and you enter it every time you open the app. Write it down: nobody
+can recover a forgotten passphrase. If you forget it, start fresh (next
+section).
+
+## 5. Starting fresh
+
+The app keeps your identity (your key and name), your contacts and the ones you
+have marked as verified in an encrypted database (`p2p.db`), next to the app
+window's own data, in one folder per computer:
 
 | System | Folder |
 | --- | --- |
@@ -103,9 +112,10 @@ verified, and the app window's own data in one folder per computer:
 
 Your data is in the `profiles/default` folder inside it. To start as a brand-new
 user, quit the app and delete the folder(s) above. The next start makes a new
-identity; other testers will see you as a new person.
+identity and asks for a name and passphrase again; other testers will see you
+as a new person.
 
-## 5. Uninstalling
+## 6. Uninstalling
 
 - **Windows:** **Settings → Apps → Installed apps**, find **p2p-app**, then
   **Uninstall**. The uninstaller has a box **"Delete the application data"**;
