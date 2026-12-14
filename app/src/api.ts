@@ -70,12 +70,21 @@ export interface FileProgress {
   total: number;
 }
 
+export type Route = "relay" | "holePunched" | "lan" | "direct";
+
+// Data with the peer now travels this way.
+export interface PeerRoute {
+  peerId: string;
+  route: Route;
+}
+
 export interface Handlers {
   peerFound(peer: Peer): void;
   searchDone(): void;
   message(msg: IncomingMessage): void;
   fileOffer(offer: FileOffer): void;
   fileProgress(p: FileProgress): void;
+  route(r: PeerRoute): void;
 }
 
 export interface DropHandlers {
@@ -131,6 +140,7 @@ const tauriApi: Api = {
       listen<IncomingMessage>("message", (e) => h.message(e.payload)),
       listen<FileOffer>("file-offer", (e) => h.fileOffer(e.payload)),
       listen<FileProgress>("file-progress", (e) => h.fileProgress(e.payload)),
+      listen<PeerRoute>("peer-route", (e) => h.route(e.payload)),
     ];
     return () => pending.forEach((p) => p.then((off) => off()));
   },
@@ -206,6 +216,7 @@ function mockApi(): Api {
       await wait(250);
       const peer = peers.find((p) => p.id === peerId);
       if (!peer || peer.name === "bob") throw new Error("peer is offline or not connected to our relay");
+      handlers?.route({ peerId, route: peer.lan ? "lan" : "holePunched" });
       setTimeout(() => handlers?.message({ from: peer, text: `echo: ${text}`, at: Date.now() }), 900);
     },
     subscribe(h) {

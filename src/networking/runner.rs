@@ -10,7 +10,7 @@ use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId};
 use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::{ConnectionId, SwarmEvent};
-use libp2p::{Multiaddr, PeerId, Swarm, identify, mdns, ping};
+use libp2p::{Multiaddr, PeerId, Swarm, dcutr, identify, mdns, ping};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -20,7 +20,7 @@ use crate::crypto::file;
 use crate::crypto::gate::{self, PeerStatus, Protocol as GateProtocol};
 use crate::crypto::identity::Identity as SigningKey;
 use crate::networking::identity::valid_username;
-use crate::networking::node::{Command, Event, Peer};
+use crate::networking::node::{Command, Event, Peer, Route};
 use crate::networking::protocol::{
     AckStatus, CHUNK_SIZE, ChatRequest, ChatResponse, FileOffer, FileRequest, FileResponse,
     open_message, open_offer, seal_message, seal_offer,
@@ -65,6 +65,7 @@ pub(super) fn spawn(
         offers: HashMap::new(),
         incoming: HashMap::new(),
         conns: HashMap::new(),
+        routes: HashMap::new(),
         dial_errors: HashMap::new(),
     };
     tokio::spawn(runner.run(commands_rx));
@@ -117,7 +118,9 @@ struct Runner {
     // Sizes of files peers offered us, by sender and hash.
     incoming: HashMap<(PeerId, [u8; 32]), u64>,
     // Open connections per peer, with whether each goes through a relay.
-    conns: HashMap<PeerId, Vec<(ConnectionId, bool)>>,
+    conns: HashMap<PeerId, Vec<(ConnectionId, Route)>>,
+    // The route last reported per peer.
+    routes: HashMap<PeerId, Route>,
     // Last reason a dial to a peer failed; request_response only reports "failed to dial".
     dial_errors: HashMap<PeerId, String>,
 }
@@ -289,10 +292,34 @@ impl Runner {
         let Some(conns) = self.conns.get(peer) else {
             return;
         };
-        if conns.contains(&(*connection_id, false)) {
-            for (id, _) in conns.iter().filter(|(_, relayed)| *relayed) {
+        if conns
+            .iter()
+            .any(|(id, route)| id == connection_id && *route != Route::Relay)
+        {
+            for (id, _) in conns.iter().filter(|(_, route)| *route == Route::Relay) {
                 self.swarm.close_connection(*id);
             }
+        }
+    }
+
+    fn route_used<Req, Res>(&mut self, event: &request_response::Event<Req, Res>) {
+        let request_response::Event::Message {
+            peer,
+            connection_id,
+            ..
+        } = event
+        else {
+            return;
+        };
+        let route = self
+            .conns
+            .get(peer)
+            .and_then(|c| c.iter().find(|(id, _)| id == connection_id))
+            .map(|(_, route)| *route);
+        if let Some(route) = route
+            && self.routes.insert(*peer, route) != Some(route)
+        {
+            let _ = self.events.send(Event::Route { peer: *peer, route });
         }
     }
 
@@ -315,11 +342,17 @@ impl Runner {
                 endpoint,
                 ..
             } => {
-                let relayed = endpoint.is_relayed();
+                let route = if endpoint.is_relayed() {
+                    Route::Relay
+                } else if is_public(endpoint.get_remote_address()) {
+                    Route::Direct
+                } else {
+                    Route::Lan
+                };
                 self.conns
                     .entry(peer_id)
                     .or_default()
-                    .push((connection_id, relayed));
+                    .push((connection_id, route));
                 if let Some(addr) = self.relay_dials.remove(&connection_id) {
                     let circuit = addr
                         .clone()
@@ -389,6 +422,7 @@ impl Runner {
                 }
                 if num_established == 0 {
                     self.conns.remove(&peer_id);
+                    self.routes.remove(&peer_id);
                     self.relays_up.remove(&peer_id);
                 }
             }
@@ -449,11 +483,25 @@ impl Runner {
             })) if !matches!(e, ping::Failure::Unsupported) => {
                 self.swarm.close_connection(connection);
             }
+            SwarmEvent::Behaviour(BehaviourEvent::Dcutr(dcutr::Event {
+                remote_peer_id,
+                result: Ok(connection),
+            })) => {
+                if let Some(c) = self.conns.get_mut(&remote_peer_id) {
+                    for (id, route) in c.iter_mut() {
+                        if *id == connection && *route == Route::Direct {
+                            *route = Route::HolePunched;
+                        }
+                    }
+                }
+            }
             SwarmEvent::Behaviour(BehaviourEvent::Chat(event)) => {
+                self.route_used(&event);
                 self.direct_works(&event);
                 self.chat_event(event)
             }
             SwarmEvent::Behaviour(BehaviourEvent::File(event)) => {
+                self.route_used(&event);
                 self.direct_works(&event);
                 self.file_event(event)
             }
