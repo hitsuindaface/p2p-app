@@ -1,0 +1,74 @@
+# Fuzz targets for every parser of network input (threat T7). Its own crate and
+# workspace, outside the main one: it needs the nightly toolchain and cargo-fuzz,
+# so `cargo xtask check` on stable never builds it. See README.md in this folder.
+
+[package]
+name = "p2p-app-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+futures = "0.3"
+libp2p = { version = "0.57.1", features = ["request-response", "cbor", "ed25519"] }
+p2p-app = { path = ".." }
+
+[dev-dependencies]
+serde = "1"   # for examples/make_seeds.rs
+
+# Keeps this crate out of the main workspace.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "envelope_open"
+path = "fuzz_targets/envelope_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chat_message"
+path = "fuzz_targets/chat_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chat_codec"
+path = "fuzz_targets/chat_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "file_codec"
+path = "fuzz_targets/file_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "file_offer"
+path = "fuzz_targets/file_offer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunk_list"
+path = "fuzz_targets/chunk_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_identity"
+path = "fuzz_targets/peer_identity.rs"
+test = false
+doc = false
+bench = false

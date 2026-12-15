@@ -1,0 +1,4 @@
+run,size_bytes,iperf_mbit_s,file_mbit_s,share_of_iperf,seconds,sha256_match,pass,error
+1,268435456,94.8,64.7,0.68,33.2,True,True,
+2,268435456,94.8,64.4,0.68,33.3,True,True,
+3,268435456,94.8,62.9,0.66,34.1,True,True,

@@ -1,10 +1,12 @@
 # Runs the Docker test lab every night: two fresh nodes on a private network
 # find each other and chat (testlab/smoke.sh), then criterion C1 is measured
-# over 20 fresh runs (testlab/c1.py). See testlab/README.md.
+# over 20 fresh runs (testlab/c1.py), criterion C2 over 3 smaller transfers
+# (testlab/c2.py; the full 1 GB x 10 run is done by hand), and the leak test
+# for T1 and T11 (testlab/leak.py). See testlab/README.md.
 #
 # Scheduled runs only use main, so only reviewed code runs here.
-# The logs and the C1 results are saved as the run artifact "testlab-results",
-# and the C1 summary table is shown on the run's summary page.
+# The logs and the results are saved as the run artifact "testlab-results",
+# and each script's summary table is shown on the run's summary page.
 
 name: lab
 
@@ -20,7 +22,8 @@ permissions:
 jobs:
   smoke:
     runs-on: ubuntu-latest
-    # Building the image takes about 4 minutes, the smoke test 1 and C1 about 10.
+    # Building the image takes about 4 minutes, the smoke test 1, C1 about 10,
+    # C2 about 5 and the leak test 1: about 21 in total.
     timeout-minutes: 60
 
     steps:
@@ -34,6 +37,16 @@ jobs:
       - name: Measure criterion C1
         if: always()
         run: python3 testlab/c1.py --runs 20
+
+      # 256 MB x 3 instead of 1 GB x 10 to stay within the time limit. The link is
+      # limited to 100 Mbit/s and 10 ms delay each way with netem.
+      - name: Measure criterion C2
+        if: always()
+        run: python3 testlab/c2.py --size 256M --runs 3
+
+      - name: Leak test (T1, T11)
+        if: always()
+        run: python3 testlab/leak.py
 
       - name: Save the lab logs
         if: always()

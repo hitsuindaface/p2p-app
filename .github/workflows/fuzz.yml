@@ -1,0 +1,62 @@
+# Fuzzes every parser of network input (threat T7) every night: one hour in
+# total, split evenly across the targets in fuzz/. A crash fails the job, and the
+# input that caused it is saved as the run artifact "fuzz-crashes".
+# See fuzz/README.md. The nightly Rust toolchain is used only here.
+#
+# Scheduled runs only use main, so only reviewed code runs here.
+
+name: fuzz
+
+on:
+  schedule:
+    - cron: "47 3 * * *"    # every night at 03:47 UTC, after the lab (02:17)
+  workflow_dispatch:        # adds a "Run workflow" button in the Actions tab
+
+# The workflow only reads the code.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # 7 targets x 510 s = 59.5 minutes of fuzzing.
+  SECONDS_PER_TARGET: 510
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    # Fuzzing takes 60 minutes; installing and building about 15 more.
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # The fuzz crate depends on the app's library, which still pulls in Tauri,
+      # so it needs the same system packages as every other build.
+      - name: Install dependencies
+        run: cargo xtask setup
+
+      - name: Install nightly Rust and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update
+          cargo install cargo-fuzz --version 0.13.2 --locked
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+
+      - name: Build the fuzz targets
+        working-directory: fuzz
+        run: cargo +nightly fuzz build
+
+      - name: Fuzz every target
+        run: bash fuzz/run.sh "$SECONDS_PER_TARGET"
+
+      - name: Save crash inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes
+          path: |
+            fuzz/artifacts/
+            fuzz/logs/
+          if-no-files-found: warn
