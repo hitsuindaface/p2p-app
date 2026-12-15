@@ -2,6 +2,10 @@
 
 A peer-to-peer messenger for the local network, written in Rust.
 
+**Just want to try the app?** Download an installer from
+[Releases](https://github.com/hitsuindaface/p2p-app/releases) and follow
+[`docs/install.md`](docs/install.md).
+
 ## Getting started
 
 ### 1. Install Rust and a C linker (once per machine)
@@ -170,3 +174,22 @@ podman build -f relay-server/Dockerfile .
 A push to `main` that changes `relay-server/` builds a `linux/arm64` image and
 pushes it to `ghcr.io/hitsuindaface/p2p-relay-server` with the tags `latest`
 and the commit SHA.
+
+## Releases
+
+Pushing a tag that starts with `v` builds the desktop app's installers (Windows
+`.exe` and `.msi`, macOS `.dmg`, Linux `.deb` and `.AppImage`) and the terminal
+app for each system, and makes a draft release with all files and
+`SHA256SUMS.txt` ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
+The tag must match `version` in `app/src-tauri/tauri.conf.json`; a suffix such as
+`-rc.1` is allowed and makes it a pre-release.
+
+```bash
+git switch main && git pull
+git tag v0.1.0-rc.1 && git push origin v0.1.0-rc.1
+```
+
+Check the draft on the Releases page, then publish it. "Run workflow" on the
+`release` workflow in the Actions tab builds the same files without a release.
+The builds are not code-signed; [`docs/install.md`](docs/install.md) tells users
+how to open them.
