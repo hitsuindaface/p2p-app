@@ -261,6 +261,9 @@ button.ghost:hover { border-color: var(--muted); }
 .preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shield { color: var(--lan); flex: none; }
 
+.not-saved { text-align: center; margin: 8px 0 0; }
+.sidebar-error { padding: 0 16px; }
+
 /* ---------------------------------------------------------------- modal */
 
 .backdrop {
@@ -300,8 +303,8 @@ button.ghost:hover { border-color: var(--muted); }
 .find-bar button { flex: none; }
 .find-list { min-height: 180px; max-height: 420px; padding-bottom: 12px; }
 
-.safety { padding: 0 18px 18px; display: flex; flex-direction: column; gap: 10px; }
-.safety p { margin: 0; line-height: 1.45; }
+.safety, .dialog-body { padding: 0 18px 18px; display: flex; flex-direction: column; gap: 10px; }
+.safety p, .dialog-body p { margin: 0; line-height: 1.45; }
 .verified-note { display: flex; align-items: center; gap: 6px; color: var(--lan); }
 .digits {
   display: grid;

@@ -57,10 +57,9 @@ and "bob" always fails to receive so the error state can be seen.
 
 ## Notes
 
-- The app is its own Cargo workspace (`[workspace]` in `src-tauri/Cargo.toml`), so the
-  root workspace, CI and `cargo xtask check` are unaffected. It shares `../target` with
-  the root workspace (`.cargo/config.toml`), so dependencies compile once.
-- The key file (`identity.key` in the profile folder) is not encrypted yet. That waits
-  for the crypto module (encrypted storage).
-- Messages live in memory only and are gone when the app closes.
+- The Rust side (`src-tauri`, crate `p2p-desktop`) is a member of the root Cargo workspace,
+  so there is one `Cargo.lock` and one `target` folder.
+- The key, name, contacts and saved chats are in a database encrypted with the passphrase.
+- A chat is only kept after the app closes if the user presses "Save chat". That adds the
+  peer as a contact and saves text messages from then on; files are not saved.
 - Message limit: 1022 bytes (the library's padded 1 KiB blob).

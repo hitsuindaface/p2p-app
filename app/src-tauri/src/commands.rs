@@ -3,7 +3,7 @@
 // UI -> Rust (invoke):  get_profile, unlock, search, send_message,
 //                       safety_number, get_verified, set_verified, file_info, send_file,
 //                       accept_file, decline_file, get_history_chats, get_history,
-//                       get_save_history, set_save_history, set_name
+//                       get_save_history, set_save_history, add_contact, set_name
 // Rust -> UI (events):  "peer-found" Peer, "search-done", "message" Message,
 //                       "file-offer" FileOffer, "file-progress" FileProgress
 //
@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use libp2p::PeerId;
 use p2p_app::crypto::envelope::Kind;
 use p2p_app::crypto::identity::Identity as SigningKey;
-use p2p_app::networking::identity::MAX_USERNAME;
+use p2p_app::networking::identity::{MAX_USERNAME, display_name};
 use p2p_app::networking::protocol::MAX_PAYLOAD;
 use p2p_app::storage::{Direction, NewMessage, Status, StorageError, Store, StoredIdentity};
 use p2p_app::{Config, Event, Identity, Node, Peer, Route};
@@ -89,6 +89,23 @@ impl AppState {
             .is_some()
     }
 
+    // Keeps a contact's saved name up to date with the one that came with their message. Like
+    // remember, it never fails the caller.
+    fn learn_name(&self, peer: &Peer) {
+        let Some(name) = &peer.username else { return };
+        let result = self.with_store(|s| {
+            if let Some(c) = s.contact(&peer.id)?
+                && takes_new_name(&c.display_name, c.verified, &placeholder(&peer.id), name)
+            {
+                s.upsert_contact(&c.public_key, name)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            eprintln!("[app] could not update a contact's name: {e}");
+        }
+    }
+
     fn node(&self) -> Result<Node, String> {
         lock(&self.node)?
             .clone()
@@ -101,6 +118,9 @@ pub struct PeerDto {
     id: String,
     // The username, or the end of the PeerId for peers without one.
     name: String,
+    // False when `name` is only the end of the PeerId. The node learns a name from the peer's
+    // first message, so after a restart a search finds everyone without one.
+    named: bool,
     // Found on the local network rather than only over the internet.
     lan: bool,
 }
@@ -110,6 +130,7 @@ impl From<&Peer> for PeerDto {
         PeerDto {
             id: p.id.to_string(),
             name: p.name(),
+            named: p.username.is_some(),
             lan: p.lan,
         }
     }
@@ -261,17 +282,20 @@ pub async fn unlock(
                     name,
                     size,
                     caption,
-                } => app.emit(
-                    "file-offer",
-                    FileOfferDto {
-                        from: PeerDto::from(&from),
-                        hash: blake3::Hash::from(hash).to_hex().to_string(),
-                        name,
-                        size,
-                        caption,
-                        at: now_ms(),
-                    },
-                ),
+                } => {
+                    app.state::<AppState>().learn_name(&from);
+                    app.emit(
+                        "file-offer",
+                        FileOfferDto {
+                            from: PeerDto::from(&from),
+                            hash: blake3::Hash::from(hash).to_hex().to_string(),
+                            name,
+                            size,
+                            caption,
+                            at: now_ms(),
+                        },
+                    )
+                }
                 Event::FileProgress {
                     to,
                     hash,
@@ -297,8 +321,9 @@ pub async fn unlock(
                 Event::Message { from, data } => {
                     let text = String::from_utf8_lossy(&data).into_owned();
                     let msg_id: [u8; 16] = rand::random();
-                    app.state::<AppState>()
-                        .remember(&from.id, Direction::In, msg_id, &text);
+                    let state = app.state::<AppState>();
+                    state.learn_name(&from);
+                    state.remember(&from.id, Direction::In, msg_id, &text);
                     app.emit(
                         "message",
                         MessageDto {
@@ -519,6 +544,7 @@ pub async fn get_history_chats(state: State<'_, AppState>) -> Result<Vec<PeerDto
             .filter(|c| c.save_history == Some(true))
             .map(|c| PeerDto {
                 id: c.peer_id.to_string(),
+                named: c.display_name != placeholder(&c.peer_id),
                 name: c.display_name,
                 lan: false,
             })
@@ -568,6 +594,18 @@ pub async fn get_save_history(
         Err(StorageError::UnknownContact) => Ok(None),
         other => other,
     })
+}
+
+// Adds the peer as a contact, unverified; an existing contact is left as it is. Only call it when
+// the user asked for it, since the contact list decides who gets through the gate.
+#[tauri::command]
+pub async fn add_contact(
+    state: State<'_, AppState>,
+    peer_id: String,
+    name: String,
+) -> Result<(), String> {
+    let key = trust::public_key(&parse_peer(&peer_id)?)?;
+    state.with_store(|s| s.add_contact(&key, &name).map(|_| ()))
 }
 
 // Only for contacts: it never adds the peer as one, since the contact list decides who gets
@@ -689,6 +727,17 @@ pub async fn decline_file(
         .map_err(|e| e.to_string())
 }
 
+// What the app shows for a peer whose name is not known: the end of the PeerId.
+fn placeholder(peer: &PeerId) -> String {
+    display_name(&None, peer)
+}
+
+// A placeholder always gives way to a real name. Otherwise a contact may rename themselves,
+// except when verified: that name is what lookalike warnings compare against.
+fn takes_new_name(stored: &str, verified: bool, placeholder: &str, new: &str) -> bool {
+    !new.trim().is_empty() && new != stored && (stored == placeholder || !verified)
+}
+
 fn parse_hash(hex: &str) -> Result<[u8; 32], String> {
     blake3::Hash::from_hex(hex)
         .map(|h| *h.as_bytes())
@@ -763,6 +812,16 @@ mod tests {
         assert!(check_new_passphrase(b"short").is_err());
         assert!(check_new_passphrase(b"long enough").is_ok());
         assert!(check_new_passphrase(&[0xff; 20]).is_err());
+    }
+
+    #[test]
+    fn saved_names_follow_real_names() {
+        assert!(takes_new_name("0000x7Kp9", false, "0000x7Kp9", "bob"));
+        assert!(takes_new_name("0000x7Kp9", true, "0000x7Kp9", "bob"));
+        assert!(takes_new_name("bob", false, "0000x7Kp9", "bobby"));
+        assert!(!takes_new_name("bob", true, "0000x7Kp9", "bobby"));
+        assert!(!takes_new_name("bob", false, "0000x7Kp9", "bob"));
+        assert!(!takes_new_name("bob", false, "0000x7Kp9", " "));
     }
 
     #[test]

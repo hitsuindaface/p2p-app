@@ -15,11 +15,13 @@ interface Props {
   verified: Record<string, VerifiedRecord>;
   unread: Record<string, number>;
   selected: string | null;
+  // Shown above the chats, for example when saved ones could not be loaded.
+  error: string | null;
   onSelect(id: string): void;
   onFind(): void;
 }
 
-export function Sidebar({ me, chats, verified, unread, selected, onSelect, onFind }: Props) {
+export function Sidebar({ me, chats, verified, unread, selected, error, onSelect, onFind }: Props) {
   const [copied, setCopied] = useState(false);
   const copyId = () => {
     navigator.clipboard.writeText(me.id).then(() => {
@@ -47,6 +49,7 @@ export function Sidebar({ me, chats, verified, unread, selected, onSelect, onFin
         </button>
       </div>
 
+      {error && <p className="error small sidebar-error">{error}</p>}
       <ul className="peers">
         {chats.length === 0 && (
           <li className="empty muted small">

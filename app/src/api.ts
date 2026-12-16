@@ -14,15 +14,30 @@ export interface Peer {
   id: string;
   // Username, or the end of the PeerId for peers without one.
   name: string;
+  // False when name is only the end of the PeerId. A search finds peers without their name
+  // until they have sent us something.
+  named: boolean;
   // Found on the local network rather than only over the internet.
   lan: boolean;
 }
 
 export interface IncomingMessage {
+  // The same key the message has in getHistory.
+  key: string;
   from: Peer;
   text: string;
   // Unix milliseconds, local receive time.
   at: number;
+}
+
+// A message saved in the encrypted database.
+export interface SavedMessage {
+  // For our own messages this is the id to pass to sendMessage again on a retry.
+  key: string;
+  mine: boolean;
+  text: string;
+  at: number;
+  status: "sent" | "failed";
 }
 
 export interface Profile {
@@ -103,14 +118,23 @@ export interface Api {
   unlock(passphrase: string, username?: string): Promise<Peer | null>;
   // Results arrive through Handlers.peerFound, then one searchDone within about 10 s.
   search(): Promise<void>;
-  // Resolves once the peer confirmed it got the message.
-  sendMessage(peerId: string, text: string): Promise<void>;
+  // Resolves once the peer confirmed it got the message. msgId comes from newMsgId; a retry
+  // passes the same one, so the saved copy is updated instead of saved twice.
+  sendMessage(peerId: string, text: string, msgId: string): Promise<void>;
   subscribe(h: Handlers): () => void;
 
   // Twelve groups of five digits; the same on both sides.
   safetyNumber(peerId: string): Promise<string>;
   getVerified(): Promise<Record<string, VerifiedRecord>>;
   setVerified(peerId: string, name: string, verified: boolean): Promise<void>;
+
+  // Peers whose chat is saved on this device.
+  getSavedChats(): Promise<Peer[]>;
+  // Saved text messages, oldest first. Files are not saved.
+  getHistory(peerId: string): Promise<SavedMessage[]>;
+  // On: adds the peer as a contact (only those can be saved) and saves messages from now on.
+  // Off: deletes what was saved.
+  setSaveHistory(peer: Peer, save: boolean): Promise<void>;
 
   // Empty when the user cancels.
   pickFiles(): Promise<OutgoingFile[]>;
@@ -132,7 +156,7 @@ const tauriApi: Api = {
   getProfile: () => invoke("get_profile"),
   unlock: (passphrase, username) => invoke("unlock", { passphrase, username }),
   search: () => invoke("search"),
-  sendMessage: (peerId, text) => invoke("send_message", { peerId, text }),
+  sendMessage: (peerId, text, msgId) => invoke("send_message", { peerId, text, msgId }),
   subscribe(h) {
     const pending: Promise<UnlistenFn>[] = [
       listen<Peer>("peer-found", (e) => h.peerFound(e.payload)),
@@ -148,6 +172,13 @@ const tauriApi: Api = {
   safetyNumber: (peerId) => invoke("safety_number", { peerId }),
   getVerified: () => invoke("get_verified"),
   setVerified: (peerId, name, verified) => invoke("set_verified", { peerId, name, verified }),
+
+  getSavedChats: () => invoke("get_history_chats"),
+  getHistory: (peerId) => invoke("get_history", { peerId }),
+  async setSaveHistory(peer, save) {
+    if (save) await invoke("add_contact", { peerId: peer.id, name: peer.name });
+    await invoke("set_save_history", { peerId: peer.id, save });
+  },
 
   async pickFiles() {
     const picked = await open({ multiple: true, directory: false });
@@ -183,15 +214,29 @@ const tauriApi: Api = {
 
 function mockApi(): Api {
   const peers: Peer[] = [
-    { id: "12D3KooWMockAlice000000000000000000000000000aLiCe1", name: "alice", lan: true },
-    { id: "12D3KooWMockBob00000000000000000000000000000000b0b2", name: "bob", lan: false },
-    { id: "12D3KooWMockNoName000000000000000000000000000x7Kp9", name: "0000x7Kp9", lan: true },
+    { id: "12D3KooWMockAlice000000000000000000000000000aLiCe1", name: "alice", named: true, lan: true },
+    { id: "12D3KooWMockBob00000000000000000000000000000000b0b2", name: "bob", named: true, lan: false },
+    { id: "12D3KooWMockNoName000000000000000000000000000x7Kp9", name: "0000x7Kp9", named: false, lan: true },
     // Same name as alice, different key: shows the lookalike warning once alice is verified.
-    { id: "12D3KooWMockFakeAlice0000000000000000000000000evil", name: "alice", lan: false },
+    { id: "12D3KooWMockFakeAlice0000000000000000000000000evil", name: "alice", named: true, lan: false },
   ];
   let handlers: Handlers | null = null;
   let me: Peer | null = null;
   const verified: Record<string, VerifiedRecord> = {};
+  // Saved chats survive a page reload, like the real database survives a restart.
+  const SAVED_KEY = "mock-saved-chats";
+  const saved: Record<string, { peer: Peer; messages: SavedMessage[] }> = JSON.parse(
+    localStorage.getItem(SAVED_KEY) ?? "{}",
+  );
+  const storeSaved = () => localStorage.setItem(SAVED_KEY, JSON.stringify(saved));
+  const remember = (peerId: string, msg: SavedMessage) => {
+    const chat = saved[peerId];
+    if (!chat) return;
+    const i = chat.messages.findIndex((m) => m.key === msg.key);
+    if (i < 0) chat.messages.push(msg);
+    else chat.messages[i] = { ...chat.messages[i], status: msg.status };
+    storeSaved();
+  };
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   return {
     async getProfile() {
@@ -205,19 +250,28 @@ function mockApi(): Api {
       };
     },
     async unlock(_passphrase, username) {
-      me = { id: "12D3KooWMockMe0000000000000000000000000000000000me", name: username ?? "me", lan: true };
+      me = { id: "12D3KooWMockMe0000000000000000000000000000000000me", name: username ?? "me", named: true, lan: true };
       return me;
     },
     async search() {
-      peers.forEach((p, i) => setTimeout(() => handlers?.peerFound(p), 300 + i * 700));
+      // Like the real node after a restart: saved peers are found without their name.
+      const found = peers.map((p) => (saved[p.id] ? { ...p, name: p.id.slice(-8), named: false } : p));
+      found.forEach((p, i) => setTimeout(() => handlers?.peerFound(p), 300 + i * 700));
       setTimeout(() => handlers?.searchDone(), 300 + peers.length * 700);
     },
-    async sendMessage(peerId, text) {
+    async sendMessage(peerId, text, msgId) {
+      const mine = { key: msgId, mine: true, text, at: Date.now() };
+      remember(peerId, { ...mine, status: "failed" });
       await wait(250);
       const peer = peers.find((p) => p.id === peerId);
       if (!peer || peer.name === "bob") throw new Error("peer is offline or not connected to our relay");
       handlers?.route({ peerId, route: peer.lan ? "lan" : "holePunched" });
-      setTimeout(() => handlers?.message({ from: peer, text: `echo: ${text}`, at: Date.now() }), 900);
+      remember(peerId, { ...mine, status: "sent" });
+      setTimeout(() => {
+        const echo = { key: `in-${newMsgId()}`, text: `echo: ${text}`, at: Date.now() };
+        remember(peerId, { ...echo, mine: false, status: "sent" });
+        handlers?.message({ ...echo, from: peer });
+      }, 900);
     },
     subscribe(h) {
       handlers = h;
@@ -243,6 +297,18 @@ function mockApi(): Api {
     async setVerified(peerId, name, on) {
       if (on) verified[peerId] = { name, verifiedAt: Date.now() };
       else delete verified[peerId];
+    },
+
+    async getSavedChats() {
+      return Object.values(saved).map((c) => ({ ...c.peer, lan: false }));
+    },
+    async getHistory(peerId) {
+      return [...(saved[peerId]?.messages ?? [])];
+    },
+    async setSaveHistory(peer, save) {
+      if (save) saved[peer.id] ??= { peer, messages: [] };
+      else delete saved[peer.id];
+      storeSaved();
     },
 
     pickFiles: () =>
@@ -326,6 +392,10 @@ function fromFileList(list: FileList | null): OutgoingFile[] {
 const inTauri = "__TAURI_INTERNALS__" in window;
 export const api: Api = inTauri ? tauriApi : mockApi();
 export const isMock = !inTauri;
+
+// A message id as the backend wants it: 16 random bytes in hex.
+export const newMsgId = () =>
+  [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
 export const byteLength = (s: string) => new TextEncoder().encode(s).length;
 

@@ -41,6 +41,10 @@ interface Props {
   messages: ChatMessage[];
   maxBytes: number;
   verified: VerifiedRecord | undefined;
+  // Found by a search or heard from this session; false for a saved chat whose peer is away.
+  seen: boolean;
+  // The chat is saved on this device.
+  saved: boolean;
   // How data with this peer last travelled; unknown until something was sent or received.
   route: Route | undefined;
   // Name of a verified contact this peer shares a name with.
@@ -52,6 +56,8 @@ interface Props {
   onAccept(m: ChatMessage): void;
   onDecline(m: ChatMessage): void;
   onShowSafety(): void;
+  // Asks whether to save this chat, or to stop saving it.
+  onSaveChat(): void;
   onFind(): void;
 }
 
@@ -68,6 +74,8 @@ export function ChatView(props: Props) {
     messages,
     maxBytes,
     verified,
+    seen,
+    saved,
     route,
     lookalike,
     onSend,
@@ -76,6 +84,7 @@ export function ChatView(props: Props) {
     onAccept,
     onDecline,
     onShowSafety,
+    onSaveChat,
     onFind,
   } = props;
   const [draft, setDraft] = useState("");
@@ -181,9 +190,20 @@ export function ChatView(props: Props) {
         <button className="ghost small" onClick={onShowSafety} title="Compare safety numbers">
           Safety number
         </button>
+        <button
+          className="ghost small"
+          onClick={onSaveChat}
+          title={saved ? "Messages are saved on this device" : "Messages are gone when you close the app"}
+        >
+          {saved ? "Saved" : "Save chat"}
+        </button>
         {route ? (
           <span className={`badge ${route === "lan" ? "lan" : "net"}`} title="How messages and files travel">
             {ROUTE_LABEL[route]}
+          </span>
+        ) : !seen ? (
+          <span className="badge muted" title="Not found on the network since you opened the app">
+            Not seen yet
           </span>
         ) : (
           <span className={`badge ${peer.lan ? "lan" : "net"}`}>{peer.lan ? "LAN" : "Internet"}</span>
@@ -239,7 +259,7 @@ export function ChatView(props: Props) {
             </div>
             {m.status === "failed" && (
               <div className="failed small">
-                Not delivered: {m.error}{" "}
+                {m.error ? `Not delivered: ${m.error}` : "Not delivered."}{" "}
                 {(!m.file || m.file.source) && (
                   <button className="link" onClick={() => onRetry(m)}>
                     Retry
@@ -249,6 +269,14 @@ export function ChatView(props: Props) {
             )}
           </div>
         ))}
+        {!saved && messages.length > 0 && (
+          <p className="muted small not-saved">
+            This chat is gone when you close the app.{" "}
+            <button className="link small" onClick={onSaveChat}>
+              Save chat
+            </button>
+          </p>
+        )}
         <div ref={end} />
       </div>
 
@@ -359,6 +387,9 @@ function extension(name: string) {
   return ext && ext.length <= 4 ? ext.toUpperCase() : "FILE";
 }
 
+// Saved messages can be days old, so anything not from today gets its date.
 function time(ms: number) {
-  return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const d = new Date(ms);
+  const clock = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.toDateString() === new Date().toDateString() ? clock : `${d.toLocaleDateString()} ${clock}`;
 }

@@ -30,4 +30,4 @@ proptest = "1.12.0"
 tempfile = "3.27.0"
 
 [workspace]
-members = [".", "xtask", "relay-server"]
+members = [".", "xtask", "relay-server", "app/src-tauri"]
