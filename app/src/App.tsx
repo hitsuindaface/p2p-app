@@ -3,6 +3,7 @@ import {
   api,
   errorText,
   isMock,
+  newMsgId,
   type FileOffer,
   type OutgoingFile,
   type Peer,
@@ -15,6 +16,7 @@ import { lookalikeOf, Sidebar, type ChatSummary } from "./components/Sidebar";
 import { ChatView, type ChatMessage } from "./components/ChatView";
 import { FindPeople } from "./components/FindPeople";
 import { SafetyNumber } from "./components/SafetyNumber";
+import { SaveChat } from "./components/SaveChat";
 
 // Peers we already offered the safety number to on first contact. The web view's storage is
 // per profile, so this is too.
@@ -27,6 +29,10 @@ const markPrompted = (id: string) => {
 
 const newKey = (prefix: string) => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
+// A peer found without a name keeps the one we know from before.
+const withName = (p: Peer, known: { name: string; named?: boolean } | undefined): Peer =>
+  p.named || !known || known.named === false ? p : { ...p, name: known.name, named: true };
+
 export default function App() {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [me, setMe] = useState<Peer | null>(null);
@@ -34,6 +40,9 @@ export default function App() {
 
   // Everyone seen this session: found by a search or written to us.
   const [peers, setPeers] = useState<Peer[]>([]);
+  // Peers whose chat is saved on this device, also when they have not been seen this session.
+  const [savedChats, setSavedChats] = useState<Record<string, Peer>>({});
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const [chats, setChats] = useState<Record<string, ChatMessage[]>>({});
   const [unread, setUnread] = useState<Record<string, number>>({});
@@ -41,6 +50,7 @@ export default function App() {
   const [verified, setVerified] = useState<Record<string, VerifiedRecord>>({});
   const [routes, setRoutes] = useState<Record<string, Route>>({});
   const [finding, setFinding] = useState(false);
+  const [savingFor, setSavingFor] = useState<Peer | null>(null);
   const [safety, setSafety] = useState<{ peerId: string; firstContact: boolean } | null>(null);
 
   const selectedRef = useRef(selected);
@@ -54,7 +64,7 @@ export default function App() {
       const i = list.findIndex((x) => x.id === p.id);
       if (i < 0) return [...list, p];
       const next = list.slice();
-      next[i] = { ...p, lan: p.lan || list[i].lan };
+      next[i] = { ...withName(p, list[i]), lan: p.lan || list[i].lan };
       return next;
     });
   }, []);
@@ -91,6 +101,25 @@ export default function App() {
       .catch((e) => setFatal(`Could not load verified contacts: ${errorText(e)}`));
   }, [me]);
 
+  // Saved chats come back as soon as the database is open. Messages that arrived in the
+  // meantime may be in the history too, so those are not added twice.
+  useEffect(() => {
+    if (!me) return;
+    const load = async () => {
+      const saved = await api.getSavedChats();
+      setSavedChats(Object.fromEntries(saved.map((p) => [p.id, p])));
+      for (const p of saved) {
+        const history = await api.getHistory(p.id);
+        setChats((c) => {
+          const live = c[p.id] ?? [];
+          const have = new Set(live.map((m) => m.key));
+          return { ...c, [p.id]: [...history.filter((m) => !have.has(m.key)), ...live] };
+        });
+      }
+    };
+    load().catch((e) => setHistoryError(errorText(e)));
+  }, [me]);
+
   useEffect(
     () =>
       api.subscribe({
@@ -99,7 +128,7 @@ export default function App() {
         message: (m) => {
           upsertPeer(m.from);
           addMessage(m.from.id, {
-            key: newKey("in"),
+            key: m.key,
             mine: false,
             text: m.text,
             at: m.at,
@@ -158,14 +187,14 @@ export default function App() {
     }
   };
 
-  const send = async (peerId: string, text: string, key = newKey("out")) => {
+  const send = async (peerId: string, text: string, key = newMsgId()) => {
     if (!chats[peerId]?.some((m) => m.key === key)) {
       addMessage(peerId, { key, mine: true, text, at: Date.now(), status: "sending" });
     } else {
       updateMessage(peerId, key, () => ({ status: "sending", error: undefined }));
     }
     try {
-      await api.sendMessage(peerId, text);
+      await api.sendMessage(peerId, text, key);
       updateMessage(peerId, key, () => ({ status: "sent" }));
     } catch (e) {
       updateMessage(peerId, key, () => ({ status: "failed", error: errorText(e) }));
@@ -257,6 +286,18 @@ export default function App() {
     });
   };
 
+  const changeSaved = async (p: Peer, on: boolean) => {
+    await api.setSaveHistory(p, on);
+    setSavedChats((s) => {
+      const next = { ...s };
+      if (on) next[p.id] = p;
+      else delete next[p.id];
+      return next;
+    });
+    // Keep the peer known, so the open chat stays usable until the app closes.
+    if (!on) setPeers((list) => (list.some((x) => x.id === p.id) ? list : [...list, p]));
+  };
+
   if (fatal) {
     return (
       <div className="center">
@@ -271,10 +312,12 @@ export default function App() {
   if (!profile) return <div className="center muted">Loading…</div>;
   if (!me) return <Onboarding profile={profile} onStarted={setMe} />;
 
-  const byId = new Map(peers.map((p) => [p.id, p]));
+  // What a peer calls itself now wins; without that, the name it was saved or verified with.
+  const known = peers.map((p) => withName(withName(p, savedChats[p.id]), verified[p.id]));
+  const byId = new Map([...Object.values(savedChats), ...known].map((p) => [p.id, p]));
   // Chats: anyone a message went to or came from, plus the one being started right now.
   const chatIds = new Set(Object.keys(chats).filter((id) => chats[id].length > 0));
-  const activeIds = new Set(chatIds);
+  const activeIds = new Set([...chatIds, ...Object.keys(savedChats)]);
   if (selected) activeIds.add(selected);
   const summaries: ChatSummary[] = [...activeIds]
     .map((id) => byId.get(id))
@@ -294,6 +337,7 @@ export default function App() {
         verified={verified}
         unread={unread}
         selected={selected}
+        error={historyError && `Could not load saved chats: ${historyError}`}
         onSelect={select}
         onFind={() => setFinding(true)}
       />
@@ -302,6 +346,8 @@ export default function App() {
         messages={peer ? (chats[peer.id] ?? []) : []}
         maxBytes={profile.maxMessageBytes}
         verified={peer ? verified[peer.id] : undefined}
+        seen={peer !== null && peers.some((p) => p.id === peer.id)}
+        saved={peer !== null && peer.id in savedChats}
         route={peer ? routes[peer.id] : undefined}
         lookalike={peer ? lookalikeOf(peer, verified) : null}
         onSend={(text) => peer && send(peer.id, text)}
@@ -310,12 +356,21 @@ export default function App() {
         onAccept={(m) => peer && m.file?.offer && accept(peer.id, m, m.file.offer)}
         onDecline={(m) => peer && m.file?.offer && decline(peer.id, m, m.file.offer)}
         onShowSafety={() => peer && setSafety({ peerId: peer.id, firstContact: false })}
+        onSaveChat={() => setSavingFor(peer)}
         onFind={() => setFinding(true)}
       />
 
+      {savingFor && (
+        <SaveChat
+          peer={savingFor}
+          saved={savingFor.id in savedChats}
+          onChange={(on) => changeSaved(savingFor, on)}
+          onClose={() => setSavingFor(null)}
+        />
+      )}
       {finding && (
         <FindPeople
-          peers={peers}
+          peers={known}
           chatIds={chatIds}
           verified={verified}
           searching={searching}

@@ -50,6 +50,7 @@ fn main() {
             commands::get_history,
             commands::get_save_history,
             commands::set_save_history,
+            commands::add_contact,
             commands::set_name,
         ])
         .run(tauri::generate_context!())
