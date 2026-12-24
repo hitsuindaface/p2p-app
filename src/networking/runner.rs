@@ -29,6 +29,8 @@ use crate::networking::swarm::{Behaviour, BehaviourEvent, current_hour, provider
 
 // A search ends after this even if DHT queries are still running.
 const SEARCH_WAIT: Duration = Duration::from_secs(10);
+// A peer that publishes its relay addresses is usually found within a second or two.
+const LOOKUP_WAIT: Duration = Duration::from_secs(5);
 const RELAY_RETRY: Duration = Duration::from_secs(30);
 // A started transfer fails on the sending side if the receiver asks for nothing for this long;
 // as long as the receiver's own give-up time, which outlasts the relay's circuit rate limit.
@@ -90,9 +92,9 @@ type Pending<Req, Res> = (PeerId, Option<Req>, oneshot::Sender<io::Result<Res>>)
 
 // Requests that could not reach a peer, waiting for a DHT lookup of the relay addresses it
 // published: peers on different relays only learn each other's that way.
-#[derive(Default)]
 struct Lookup {
     queries: HashSet<kad::QueryId>,
+    deadline: Instant,
     chat: Vec<(ChatRequest, oneshot::Sender<io::Result<()>>)>,
     file: Vec<(FileRequest, oneshot::Sender<io::Result<FileResponse>>)>,
 }
@@ -150,6 +152,15 @@ impl Runner {
                     self.end_search_if_done();
                     self.rotate_key();
                     self.fail_stalled();
+                    let overdue: Vec<_> = self
+                        .lookups
+                        .iter()
+                        .filter(|(_, l)| l.deadline <= Instant::now())
+                        .map(|(peer, _)| *peer)
+                        .collect();
+                    for peer in overdue {
+                        self.retry(peer);
+                    }
                 }
                 cmd = commands.recv() => match cmd {
                     Some(cmd) => self.command(cmd),
@@ -336,7 +347,9 @@ impl Runner {
                 .into_iter()
                 .map(|hour| kad.get_providers(provider_key(hour)))
                 .collect(),
-            ..Default::default()
+            deadline: Instant::now() + LOOKUP_WAIT,
+            chat: Vec::new(),
+            file: Vec::new(),
         })
     }
 
