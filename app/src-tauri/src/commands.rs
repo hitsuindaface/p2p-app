@@ -264,7 +264,7 @@ pub async fn unlock(
         // Any free port, so several copies can run on one machine.
         tcp_port: 0,
         lan_discovery: true,
-        relays: p2p_app::default_relays(),
+        relays: saved_relays(&state)?,
     };
     let (node, mut events) = Node::start(cfg).map_err(|e| e.to_string())?;
     let me = PeerDto::from(node.me());
@@ -631,6 +631,49 @@ pub async fn set_save_history(
         return Err("history can only be saved with contacts: add them as a contact first".into());
     }
     Ok(())
+}
+
+fn saved_relays(state: &AppState) -> Result<Vec<libp2p::Multiaddr>, String> {
+    let saved = state.with_store(|s| s.relays())?;
+    Ok(saved
+        .iter()
+        .filter_map(|r| p2p_app::parse_relay(r).ok())
+        .collect())
+}
+
+// Saves the change, then has the running node use the new list. Returns the saved relays.
+fn change_relays(
+    state: &AppState,
+    change: impl FnOnce(&Store) -> Result<(), StorageError>,
+) -> Result<Vec<String>, String> {
+    state.with_store(change)?;
+    if let Ok(node) = state.node() {
+        node.set_relays(saved_relays(state)?)
+            .map_err(|e| e.to_string())?;
+    }
+    state.with_store(|s| s.relays())
+}
+
+#[tauri::command]
+pub async fn get_relays(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    state.with_store(|s| s.relays())
+}
+
+// Takes a multiaddr or host[:port].
+#[tauri::command]
+pub async fn add_relay(state: State<'_, AppState>, address: String) -> Result<Vec<String>, String> {
+    let addr = p2p_app::parse_relay(&address)
+        .map_err(|e| e.to_string())?
+        .to_string();
+    change_relays(&state, |s| s.add_relay(&addr))
+}
+
+#[tauri::command]
+pub async fn remove_relay(
+    state: State<'_, AppState>,
+    address: String,
+) -> Result<Vec<String>, String> {
+    change_relays(&state, |s| s.remove_relay(&address))
 }
 
 #[derive(Serialize)]

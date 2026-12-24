@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use libp2p::multiaddr::Protocol;
 use libp2p::{Multiaddr, PeerId};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
@@ -26,14 +27,40 @@ const RETRY_WAIT: Duration = Duration::from_secs(1);
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
 const GIVE_UP: Duration = Duration::from_secs(180);
 
-// Relays the app uses unless told otherwise. Add, remove or move relays here.
-const DEFAULT_RELAYS: &[&str] = &["/dns4/p2p.miro.zip/tcp/47802"];
+pub const RELAY_PORT: u16 = 47802;
 
-pub fn default_relays() -> Vec<Multiaddr> {
-    DEFAULT_RELAYS
-        .iter()
-        .filter_map(|a| a.parse().ok())
-        .collect()
+// A relay as a user types it: a multiaddr, or host[:port] with RELAY_PORT by default.
+pub fn parse_relay(s: &str) -> io::Result<Multiaddr> {
+    let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("{s:?}: {why}"));
+    let s = s.trim();
+    let addr: Multiaddr = if s.starts_with('/') {
+        s.parse().map_err(|_| bad("not a multiaddr"))?
+    } else {
+        let (host, port) = match s.split_once(':') {
+            Some((host, port)) => (host, port.parse().map_err(|_| bad("not a port"))?),
+            None => (s, RELAY_PORT),
+        };
+        if host.is_empty() || host.contains(|c: char| c == '/' || c.is_whitespace()) {
+            return Err(bad("not a host name"));
+        }
+        let kind = if host.parse::<std::net::Ipv4Addr>().is_ok() {
+            "ip4"
+        } else {
+            "dns4"
+        };
+        format!("/{kind}/{host}/tcp/{port}")
+            .parse()
+            .map_err(|_| bad("not a host name"))?
+    };
+    if !addr.iter().any(|p| matches!(p, Protocol::Tcp(_))) {
+        return Err(bad("needs a TCP port"));
+    }
+    if addr.iter().any(|p| matches!(p, Protocol::P2p(_))) {
+        return Err(bad(
+            "leave out /p2p/..., the relay's id is learned on connect",
+        ));
+    }
+    Ok(addr)
 }
 
 pub struct Config {
@@ -103,6 +130,7 @@ pub enum Event {
 pub(super) enum Command {
     Search,
     SetContacts(HashSet<PeerId>),
+    SetRelays(Vec<Multiaddr>),
     Send {
         to: PeerId,
         data: Vec<u8>,
@@ -180,6 +208,11 @@ impl Node {
     // changes. Until it is first called the gate is open, so every peer is allowed.
     pub fn set_contacts(&self, contacts: impl IntoIterator<Item = PeerId>) -> io::Result<()> {
         self.command(Command::SetContacts(contacts.into_iter().collect()))
+    }
+
+    // Registers with relays that are new and leaves the ones no longer listed.
+    pub fn set_relays(&self, relays: Vec<Multiaddr>) -> io::Result<()> {
+        self.command(Command::SetRelays(relays))
     }
 
     pub async fn send(&self, to: PeerId, data: &[u8]) -> io::Result<()> {
@@ -395,5 +428,35 @@ impl Node {
         self.commands
             .send(c)
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "node stopped"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_addresses() {
+        for (typed, addr) in [
+            ("p2p.luddes.dev", "/dns4/p2p.luddes.dev/tcp/47802"),
+            (
+                " relay.example.com:4001 ",
+                "/dns4/relay.example.com/tcp/4001",
+            ),
+            ("203.0.113.5", "/ip4/203.0.113.5/tcp/47802"),
+            ("/ip6/2001:db8::1/tcp/47802", "/ip6/2001:db8::1/tcp/47802"),
+        ] {
+            assert_eq!(parse_relay(typed).unwrap().to_string(), addr, "{typed}");
+        }
+        for bad in [
+            "",
+            "host:port",
+            "a b",
+            "/dns4/x.example",
+            "/garbage",
+            "/dns4/x.example/tcp/1/p2p/12D3KooWLEtrWbkXoYiHbXykuKFGMsxmbJ8cEs6XLTzJDdr89CJq",
+        ] {
+            assert!(parse_relay(bad).is_err(), "{bad:?}");
+        }
     }
 }

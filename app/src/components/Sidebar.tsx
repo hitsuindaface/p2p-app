@@ -19,9 +19,10 @@ interface Props {
   error: string | null;
   onSelect(id: string): void;
   onFind(): void;
+  onRelays(): void;
 }
 
-export function Sidebar({ me, chats, verified, unread, selected, error, onSelect, onFind }: Props) {
+export function Sidebar({ me, chats, verified, unread, selected, error, onSelect, onFind, onRelays }: Props) {
   const [copied, setCopied] = useState(false);
   const copyId = () => {
     navigator.clipboard.writeText(me.id).then(() => {
@@ -40,6 +41,9 @@ export function Sidebar({ me, chats, verified, unread, selected, error, onSelect
             {copied ? "copied" : short(me.id)}
           </button>
         </div>
+        <button className="link small" onClick={onRelays} title="Relays this app uses">
+          Relays
+        </button>
       </div>
 
       <div className="peers-head">

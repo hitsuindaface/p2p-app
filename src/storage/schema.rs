@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 use super::error::StorageError;
 
-const MIGRATIONS: &[&str] = &[include_str!("schema_v1.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql")];
 
 pub(super) fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
     let supported = MIGRATIONS.len() as i64;
@@ -42,6 +42,7 @@ mod tests {
             "seen_msg_ids",
             "file_transfers",
             "file_chunks",
+            "relays",
         ] {
             let n: i64 = store
                 .conn

@@ -15,6 +15,7 @@ import { Onboarding } from "./components/Onboarding";
 import { lookalikeOf, Sidebar, type ChatSummary } from "./components/Sidebar";
 import { ChatView, type ChatMessage } from "./components/ChatView";
 import { FindPeople } from "./components/FindPeople";
+import { Relays } from "./components/Relays";
 import { SafetyNumber } from "./components/SafetyNumber";
 import { SaveChat } from "./components/SaveChat";
 
@@ -50,6 +51,7 @@ export default function App() {
   const [verified, setVerified] = useState<Record<string, VerifiedRecord>>({});
   const [routes, setRoutes] = useState<Record<string, Route>>({});
   const [finding, setFinding] = useState(false);
+  const [showRelays, setShowRelays] = useState(false);
   const [savingFor, setSavingFor] = useState<Peer | null>(null);
   const [safety, setSafety] = useState<{ peerId: string; firstContact: boolean } | null>(null);
 
@@ -340,6 +342,7 @@ export default function App() {
         error={historyError && `Could not load saved chats: ${historyError}`}
         onSelect={select}
         onFind={() => setFinding(true)}
+        onRelays={() => setShowRelays(true)}
       />
       <ChatView
         peer={peer}
@@ -368,6 +371,7 @@ export default function App() {
           onClose={() => setSavingFor(null)}
         />
       )}
+      {showRelays && <Relays onClose={() => setShowRelays(false)} />}
       {finding && (
         <FindPeople
           peers={known}

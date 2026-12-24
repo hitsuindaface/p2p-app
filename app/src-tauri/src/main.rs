@@ -52,6 +52,9 @@ fn main() {
             commands::set_save_history,
             commands::add_contact,
             commands::set_name,
+            commands::get_relays,
+            commands::add_relay,
+            commands::remove_relay,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the app");

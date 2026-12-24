@@ -151,13 +151,18 @@ punch a direct connection; if that fails, messages stay on the relay, which
 limits each circuit to about 128 KiB and 2 minutes.
 
 ```bash
-cargo run -r                                   # uses the default relays
-cargo run -r -- /ip4/203.0.113.5/tcp/47802     # other relay(s)
+cargo run -r                                   # uses the saved relays
+cargo run -r -- relay.example.com:47802        # other relay(s) for this run only
 ```
 
-The default relays are `DEFAULT_RELAYS` in `src/networking/node.rs`.
+Relays are saved in the database, which starts with `p2p.luddes.dev`
+(`src/storage/schema_v2.sql`). Add or remove them in the app under Relays, or in
+the CLI. A relay is a host name, `host:port` (port 47802 by default) or a multiaddr.
+The CLI keeps its database in `P2P_DATA_DIR` (default `~/.p2p-cli`), opened with
+`P2P_PASSPHRASE` (default empty).
 
-CLI commands: `list`, `send <index> <text>`, `quit`.
+CLI commands: `list`, `send <index> <text>`, `sendfile <index or peer id> <path>`,
+`relays`, `addrelay <address>`, `removerelay <address>`, `quit`.
 
 ## Relay server
 

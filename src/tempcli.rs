@@ -6,22 +6,30 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use libp2p::identity::Keypair;
-use p2p_app::{Config, Event, Identity, Node, Peer, default_relays};
+use p2p_app::storage::Store;
+use p2p_app::{Config, Event, Identity, Node, Peer, parse_relay};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const HELP: &str =
-    "commands: list | send <index> <text> | sendfile <index or peer id> <path> | quit (or Ctrl+C)";
+const HELP: &str = "commands: list | send <index> <text> | sendfile <index or peer id> <path> | \
+relays | addrelay <address> | removerelay <address> | quit (or Ctrl+C)";
 
-// Usage: p2p-app [relay multiaddr]...  (no arguments: the default relays)
+// Usage: p2p-app [relay]...  (no arguments: the saved relays)
+// Relays are saved in an encrypted database in P2P_DATA_DIR (default ~/.p2p-cli), opened with
+// P2P_PASSPHRASE (default empty).
 // With P2P_ACCEPT_DIR set, every file offered is accepted and saved in that folder.
 pub async fn run() -> io::Result<()> {
-    let mut relays: Vec<_> = std::env::args()
+    let dir = std::env::var_os("P2P_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|h| h.join(".p2p-cli")))
+        .unwrap_or_else(|| PathBuf::from(".p2p-cli"));
+    let passphrase = std::env::var("P2P_PASSPHRASE").unwrap_or_default();
+    let store = Store::open(&dir, passphrase.as_bytes()).map_err(io::Error::other)?;
+    let mut relays = std::env::args()
         .skip(1)
-        .map(|a| a.parse())
-        .collect::<Result<_, _>>()
-        .map_err(io::Error::other)?;
+        .map(|a| parse_relay(&a))
+        .collect::<io::Result<Vec<_>>>()?;
     if relays.is_empty() {
-        relays = default_relays();
+        relays = saved_relays(&store)?;
     }
     let cfg = Config {
         identity: placeholder_identity(),
@@ -90,11 +98,35 @@ pub async fn run() -> io::Result<()> {
                     _ => println!("usage: sendfile <index or peer id> <path>"),
                 }
             }
+            "relays" => match store.relays() {
+                Ok(relays) => relays.iter().for_each(|r| println!("  {r}")),
+                Err(e) => println!("could not read relays: {e}"),
+            },
+            "addrelay" | "removerelay" => match change_relays(&node, &store, cmd, rest) {
+                Ok(()) => println!("relays saved"),
+                Err(e) => println!("relays not changed: {e}"),
+            },
             "quit" => break,
             _ => println!("{HELP}"),
         }
     }
     Ok(())
+}
+
+fn saved_relays(store: &Store) -> io::Result<Vec<libp2p::Multiaddr>> {
+    let saved = store.relays().map_err(io::Error::other)?;
+    Ok(saved.iter().filter_map(|r| parse_relay(r).ok()).collect())
+}
+
+fn change_relays(node: &Node, store: &Store, cmd: &str, addr: &str) -> io::Result<()> {
+    let addr = parse_relay(addr)?.to_string();
+    if cmd == "addrelay" {
+        store.add_relay(&addr)
+    } else {
+        store.remove_relay(&addr)
+    }
+    .map_err(io::Error::other)?;
+    node.set_relays(saved_relays(store)?)
 }
 
 fn list(node: &Node, peers: &Mutex<Vec<Peer>>) {
