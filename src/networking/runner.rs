@@ -86,6 +86,8 @@ struct Offer {
     done: Option<oneshot::Sender<io::Result<()>>>,
 }
 
+type Pending<Req, Res> = (PeerId, Option<Req>, oneshot::Sender<io::Result<Res>>);
+
 // Requests that could not reach a peer, waiting for a DHT lookup of the relay addresses it
 // published: peers on different relays only learn each other's that way.
 #[derive(Default)]
@@ -122,16 +124,8 @@ struct Runner {
     hour: u64,
     search: Option<Search>,
     // With the request while it may still be retried after a lookup.
-    sends:
-        HashMap<OutboundRequestId, (PeerId, Option<ChatRequest>, oneshot::Sender<io::Result<()>>)>,
-    file_sends: HashMap<
-        OutboundRequestId,
-        (
-            PeerId,
-            Option<FileRequest>,
-            oneshot::Sender<io::Result<FileResponse>>,
-        ),
-    >,
+    sends: HashMap<OutboundRequestId, Pending<ChatRequest, ()>>,
+    file_sends: HashMap<OutboundRequestId, Pending<FileRequest, FileResponse>>,
     lookups: HashMap<PeerId, Lookup>,
     // Files offered, by receiver and hash; only that receiver may fetch them.
     offers: HashMap<(PeerId, [u8; 32]), Offer>,
