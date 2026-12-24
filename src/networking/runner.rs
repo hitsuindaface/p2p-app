@@ -62,6 +62,7 @@ pub(super) fn spawn(
         search: None,
         sends: HashMap::new(),
         file_sends: HashMap::new(),
+        lookups: HashMap::new(),
         offers: HashMap::new(),
         incoming: HashMap::new(),
         conns: HashMap::new(),
@@ -83,6 +84,15 @@ struct Offer {
     last_fetch: Option<Instant>,
     // Resolved once the receiver reports the whole file arrived, or declined.
     done: Option<oneshot::Sender<io::Result<()>>>,
+}
+
+// Requests that could not reach a peer, waiting for a DHT lookup of the relay addresses it
+// published: peers on different relays only learn each other's that way.
+#[derive(Default)]
+struct Lookup {
+    queries: HashSet<kad::QueryId>,
+    chat: Vec<(ChatRequest, oneshot::Sender<io::Result<()>>)>,
+    file: Vec<(FileRequest, oneshot::Sender<io::Result<FileResponse>>)>,
 }
 
 struct Search {
@@ -111,8 +121,18 @@ struct Runner {
     lan: HashSet<PeerId>,
     hour: u64,
     search: Option<Search>,
-    sends: HashMap<OutboundRequestId, (PeerId, oneshot::Sender<io::Result<()>>)>,
-    file_sends: HashMap<OutboundRequestId, (PeerId, oneshot::Sender<io::Result<FileResponse>>)>,
+    // With the request while it may still be retried after a lookup.
+    sends:
+        HashMap<OutboundRequestId, (PeerId, Option<ChatRequest>, oneshot::Sender<io::Result<()>>)>,
+    file_sends: HashMap<
+        OutboundRequestId,
+        (
+            PeerId,
+            Option<FileRequest>,
+            oneshot::Sender<io::Result<FileResponse>>,
+        ),
+    >,
+    lookups: HashMap<PeerId, Lookup>,
     // Files offered, by receiver and hash; only that receiver may fetch them.
     offers: HashMap<(PeerId, [u8; 32]), Offer>,
     // Sizes of files peers offered us, by sender and hash.
@@ -218,13 +238,11 @@ impl Runner {
                     Ok(b) => b,
                     Err(e) => return drop(reply.send(Err(e))),
                 };
-                self.add_relay_addresses(to);
                 let request = ChatRequest {
                     username: self.username.clone(),
                     blob,
                 };
-                let id = self.swarm.behaviour_mut().chat.send_request(&to, request);
-                self.sends.insert(id, (to, reply));
+                self.send_chat(to, request, true, reply);
             }
             Command::OfferFile {
                 to,
@@ -247,7 +265,6 @@ impl Runner {
                     done: Some(done),
                 };
                 self.offers.insert((to, hash), offer);
-                self.add_relay_addresses(to);
                 let offer = FileOffer {
                     hash,
                     name,
@@ -265,8 +282,7 @@ impl Runner {
                     username: self.username.clone(),
                     envelope,
                 };
-                let id = self.swarm.behaviour_mut().file.send_request(&to, request);
-                self.file_sends.insert(id, (to, reply));
+                self.send_file(to, request, true, reply);
             }
             Command::Accept { peer, hash, size } => {
                 let _ = size.send(self.incoming.get(&(peer, hash)).copied());
@@ -279,10 +295,68 @@ impl Runner {
                 if let FileRequest::Decline { hash } = &request {
                     self.incoming.remove(&(peer, *hash));
                 }
-                self.add_relay_addresses(peer);
-                let id = self.swarm.behaviour_mut().file.send_request(&peer, request);
-                self.file_sends.insert(id, (peer, reply));
+                self.send_file(peer, request, true, reply);
             }
+        }
+    }
+
+    fn send_chat(
+        &mut self,
+        to: PeerId,
+        request: ChatRequest,
+        may_retry: bool,
+        reply: oneshot::Sender<io::Result<()>>,
+    ) {
+        self.add_relay_addresses(to);
+        let id = self
+            .swarm
+            .behaviour_mut()
+            .chat
+            .send_request(&to, request.clone());
+        self.sends
+            .insert(id, (to, may_retry.then_some(request), reply));
+    }
+
+    fn send_file(
+        &mut self,
+        to: PeerId,
+        request: FileRequest,
+        may_retry: bool,
+        reply: oneshot::Sender<io::Result<FileResponse>>,
+    ) {
+        self.add_relay_addresses(to);
+        let id = self
+            .swarm
+            .behaviour_mut()
+            .file
+            .send_request(&to, request.clone());
+        self.file_sends
+            .insert(id, (to, may_retry.then_some(request), reply));
+    }
+
+    fn look_up(&mut self, peer: PeerId) -> &mut Lookup {
+        let hours = [self.hour, self.hour - 1];
+        let kad = &mut self.swarm.behaviour_mut().kad;
+        self.lookups.entry(peer).or_insert_with(|| Lookup {
+            queries: hours
+                .into_iter()
+                .map(|hour| kad.get_providers(provider_key(hour)))
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    // Sends what waited for the lookup once more. Kad only knows the addresses it found while
+    // its queries run, so they are left to finish on their own.
+    fn retry(&mut self, peer: PeerId) {
+        let Some(lookup) = self.lookups.remove(&peer) else {
+            return;
+        };
+        for (request, reply) in lookup.chat {
+            self.send_chat(peer, request, false, reply);
+        }
+        for (request, reply) in lookup.file {
+            self.send_file(peer, request, false, reply);
         }
     }
 
@@ -398,8 +472,8 @@ impl Runner {
                     eprintln!("[node] relay {addr} unreachable: {error}");
                 } else if let Some(peer) = peer_id
                     // Only peers we are sending to; DHT lookups dial many peers that fail.
-                    && (self.sends.values().any(|(to, _)| *to == peer)
-                        || self.file_sends.values().any(|(to, _)| *to == peer))
+                    && (self.sends.values().any(|(to, ..)| *to == peer)
+                        || self.file_sends.values().any(|(to, ..)| *to == peer))
                 {
                     self.dial_errors
                         .insert(peer, dial_reason(&error.to_string()));
@@ -473,6 +547,23 @@ impl Runner {
                 step,
                 ..
             })) => {
+                let ready: Vec<PeerId> = self
+                    .lookups
+                    .iter_mut()
+                    .filter(|(_, l)| l.queries.contains(&id))
+                    .filter_map(|(peer, l)| {
+                        if step.last {
+                            l.queries.remove(&id);
+                        }
+                        let found = matches!(&result, QueryResult::GetProviders(Ok(
+                            GetProvidersOk::FoundProviders { providers, .. }
+                        )) if providers.contains(peer));
+                        (found || l.queries.is_empty()).then_some(*peer)
+                    })
+                    .collect();
+                for peer in ready {
+                    self.retry(peer);
+                }
                 if let QueryResult::GetProviders(Ok(GetProvidersOk::FoundProviders {
                     providers,
                     ..
@@ -608,7 +699,7 @@ impl Runner {
                     response,
                 } => {
                     self.dial_errors.remove(&peer);
-                    if let Some((_, reply)) = self.sends.remove(&request_id) {
+                    if let Some((.., reply)) = self.sends.remove(&request_id) {
                         let result = match response.status {
                             AckStatus::Delivered => Ok(()),
                             AckStatus::Rejected => {
@@ -625,7 +716,13 @@ impl Runner {
                 error,
                 ..
             } => {
-                if let Some((_, reply)) = self.sends.remove(&request_id) {
+                if let Some((_, request, reply)) = self.sends.remove(&request_id) {
+                    if let (request_response::OutboundFailure::DialFailure, Some(request)) =
+                        (&error, request)
+                    {
+                        self.look_up(peer).chat.push((request, reply));
+                        return;
+                    }
                     let reason = match (&error, self.dial_errors.remove(&peer)) {
                         (request_response::OutboundFailure::DialFailure, Some(r)) => r,
                         _ => error.to_string(),
@@ -780,7 +877,7 @@ impl Runner {
                     response,
                 } => {
                     self.dial_errors.remove(&peer);
-                    if let Some((_, reply)) = self.file_sends.remove(&request_id) {
+                    if let Some((.., reply)) = self.file_sends.remove(&request_id) {
                         let _ = reply.send(Ok(response));
                     }
                 }
@@ -791,7 +888,13 @@ impl Runner {
                 error,
                 ..
             } => {
-                if let Some((_, reply)) = self.file_sends.remove(&request_id) {
+                if let Some((_, request, reply)) = self.file_sends.remove(&request_id) {
+                    if let (request_response::OutboundFailure::DialFailure, Some(request)) =
+                        (&error, request)
+                    {
+                        self.look_up(peer).file.push((request, reply));
+                        return;
+                    }
                     let reason = match (&error, self.dial_errors.remove(&peer)) {
                         (request_response::OutboundFailure::DialFailure, Some(r)) => r,
                         _ => error.to_string(),
