@@ -136,6 +136,12 @@ export interface Api {
   // Off: deletes what was saved.
   setSaveHistory(peer: Peer, save: boolean): Promise<void>;
 
+  // Saved relays; add and remove return the list after the change, which the node uses at once.
+  getRelays(): Promise<string[]>;
+  // Takes host, host:port or a multiaddr.
+  addRelay(address: string): Promise<string[]>;
+  removeRelay(address: string): Promise<string[]>;
+
   // Empty when the user cancels.
   pickFiles(): Promise<OutgoingFile[]>;
   // Offers the file with the caption. Progress arrives through Handlers.fileProgress with this
@@ -175,6 +181,9 @@ const tauriApi: Api = {
 
   getSavedChats: () => invoke("get_history_chats"),
   getHistory: (peerId) => invoke("get_history", { peerId }),
+  getRelays: () => invoke("get_relays"),
+  addRelay: (address) => invoke("add_relay", { address }),
+  removeRelay: (address) => invoke("remove_relay", { address }),
   async setSaveHistory(peer, save) {
     if (save) await invoke("add_contact", { peerId: peer.id, name: peer.name });
     await invoke("set_save_history", { peerId: peer.id, save });
@@ -221,6 +230,7 @@ function mockApi(): Api {
     { id: "12D3KooWMockFakeAlice0000000000000000000000000evil", name: "alice", named: true, lan: false },
   ];
   let handlers: Handlers | null = null;
+  const relays = new Set(["/dns4/p2p.luddes.dev/tcp/47802"]);
   let me: Peer | null = null;
   const verified: Record<string, VerifiedRecord> = {};
   // Saved chats survive a page reload, like the real database survives a restart.
@@ -309,6 +319,18 @@ function mockApi(): Api {
       if (save) saved[peer.id] ??= { peer, messages: [] };
       else delete saved[peer.id];
       storeSaved();
+    },
+
+    async getRelays() {
+      return [...relays];
+    },
+    async addRelay(address) {
+      relays.add(address.trim());
+      return [...relays];
+    },
+    async removeRelay(address) {
+      relays.delete(address);
+      return [...relays];
     },
 
     pickFiles: () =>

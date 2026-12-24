@@ -3,6 +3,7 @@ mod contacts;
 mod error;
 mod identity;
 mod messages;
+mod relays;
 mod schema;
 
 use std::path::Path;

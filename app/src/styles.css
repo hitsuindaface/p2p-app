@@ -426,3 +426,6 @@ button.ghost:hover { border-color: var(--muted); }
 @media (prefers-reduced-motion: reduce) {
   .backdrop, .modal, .drop-overlay, .drop-target, .chip { animation: none; }
 }
+.relay { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 18px; }
+.relay .mono { overflow-wrap: anywhere; }
+.relays-note { padding: 0 18px; margin: 0 0 8px; }

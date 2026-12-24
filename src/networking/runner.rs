@@ -182,6 +182,15 @@ impl Runner {
     fn command(&mut self, cmd: Command) {
         match cmd {
             Command::SetContacts(contacts) => self.contacts = Some(contacts),
+            Command::SetRelays(relays) => {
+                for (peer, addr) in &self.relays_up {
+                    if !relays.contains(addr) {
+                        let _ = self.swarm.disconnect_peer_id(*peer);
+                    }
+                }
+                self.relays = relays;
+                self.dial_relays();
+            }
             Command::Search => {
                 let kad = &mut self.swarm.behaviour_mut().kad;
                 if let Some(old) = self.search.take() {
