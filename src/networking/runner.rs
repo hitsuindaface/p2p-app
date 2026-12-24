@@ -363,14 +363,19 @@ impl Runner {
                     .or_default()
                     .push((connection_id, route));
                 if let Some(addr) = self.relay_dials.remove(&connection_id) {
-                    let circuit = addr
-                        .clone()
-                        .with(Protocol::P2p(peer_id))
-                        .with(Protocol::P2pCircuit);
-                    if let Err(e) = self.swarm.listen_on(circuit) {
-                        eprintln!("[node] relay reservation at {addr} failed: {e}");
+                    // Removed while the dial was under way.
+                    if !self.relays.contains(&addr) {
+                        self.swarm.close_connection(connection_id);
+                    } else {
+                        let circuit = addr
+                            .clone()
+                            .with(Protocol::P2p(peer_id))
+                            .with(Protocol::P2pCircuit);
+                        if let Err(e) = self.swarm.listen_on(circuit) {
+                            eprintln!("[node] relay reservation at {addr} failed: {e}");
+                        }
+                        self.relays_up.insert(peer_id, addr);
                     }
-                    self.relays_up.insert(peer_id, addr);
                 }
             }
             SwarmEvent::NewListenAddr { address, .. }
@@ -411,6 +416,7 @@ impl Runner {
                     if let Err(e) = &reason {
                         eprintln!("[node] relay reservation {addr} closed: {e}");
                     }
+                    self.swarm.remove_external_address(addr);
                     let relay = addr.iter().find_map(|p| match p {
                         Protocol::P2p(id) => Some(id),
                         _ => None,
